@@ -81,9 +81,10 @@ function prepare_common_deps()
         for base in "${ASCEND_CANN_PACKAGE_PATH}" \
                     "${ASCEND_HOME_PATH:-}" \
                     "/usr/local/Ascend/ascend-toolkit/latest" \
-                    "/usr/local/Ascend/cann-9.1.0"; do
+                    "/usr/local/Ascend/cann-9.1.0" \
+                    "/usr/local/Ascend/cann-9.2.1"; do
             candidate="${base}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common"
-            if [ -n "${base}" ] && [ -f "${candidate}/buffer.h" ]; then
+            if [ -n "${base}" ] && { [ -f "${candidate}/buffer.h" ] || [ -f "${candidate}/atvoss/util/buffer.h"]; }; then
                 CANN_COMMON="${candidate}"
                 break
             fi
@@ -106,12 +107,31 @@ function prepare_common_deps()
         offset_calculator.h
     )
     local required_files=("${common_files[@]}" "memcopy")
+
+    declare -A scatter_map=(
+        ["buffer.h"]="atvoss/util"
+        ["buffer_manager.h"]="blaze/gemm/utils"
+        ["buffers_policy.h"]="op_kernel"
+        ["buffer_mix_core.h"]="op_kernel"
+        ["CopyInL1.h"]="op_kernel"
+        ["FixpipeOut.h"]="op_kernel"
+        ["matmul.h"]="op_kernel"
+        ["offset_calculator.h"]="op_kernel"
+        ["memcopy.h"]="op_kernel"
+    )
     if [[ "${ascend_compute_unit}" == *"ascend950"* ]]; then
         required_files+=("arch35/vf")
     fi
     for file in "${required_files[@]}"; do
-        if [ ! -e "${CANN_COMMON}/${file}" ]; then
-            log "ERROR: Missing ${CANN_COMMON}/${file}"
+        local subdir="${scatter_map[$file]:-}"
+        local found_path=""
+        if [ -e "${CANN_COMMON}/${file}" ]; then
+            found_path="${CANN_COMMON}/${file}"
+        elif [ -n "${subdir}" ] && [ -e "${CANN_COMMON}/${subdir}/${file}" ]; then
+            found_path="${CANN_COMMON}/${subdir}/${file}"
+        fi
+        if [ -z "${found_path}" ]; then
+            log "ERROR: Missing ${CANN_COMMON}/${file} (also checked ${CANN_COMMON}/${subdir}/${file})"
             exit 1
         fi
     done
@@ -124,9 +144,23 @@ function prepare_common_deps()
         cp -rf "${CANN_COMMON}/." "${COMMON_DST}/"
     else
         for file in "${common_files[@]}"; do
-            cp -f "${CANN_COMMON}/${file}" "${COMMON_DST}/"
+            local subdir="${scatter_map[$file]:-}"
+            if [ -f "${CANN_COMMON}/${file}" ]; then
+                cp -f "${CANN_COMMON}/${file}" "${COMMON_DST}/"
+            elif [ -n "${subdir}" ] && [ -f "${CANN_COMMON}/${subdir}/${file}" ]; then
+                cp -f "${CANN_COMMON}/${subdir}/${file}" "${COMMON_DST}/"
+            else
+                log "ERROR: Cannot find ${file} to copy"
+                exit 1
+            fi
         done
-        cp -rf "${CANN_COMMON}/memcopy" "${COMMON_DST}/"
+        if [ -d "${CANN_COMMON}/memcpy" ]; then
+            cp -rf "${CANN_COMMON}/memcopy" "${COMMON_DST}/"
+        elif [ -d "${CANN_COMMON}/op_kernel/memcpy" ]; then
+            cp -rf "${CANN_COMMON}/op_kernel/memcopy" "${COMMON_DST}/"
+        else
+            log "ERROR: Cannot find memcopy dir"
+            exit 1
     fi
 }
 
