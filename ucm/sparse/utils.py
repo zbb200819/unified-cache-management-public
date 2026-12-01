@@ -53,18 +53,18 @@ INDEXER_OFFLOAD_BLOCKS = INDEXER_OFFLOAD_TOKENS // DEFAULT_BLOCK_SIZE
 INDEXER_PREFETCH_TOKENS = 32768
 
 ###### GSA offload params
-REMAIN_TOKENS = 3072
-SPA_TOKENS_LEN = 5120
+GSA_SPARSE_LEN = _env_bool("UCM_GSA_SPARSE_LEN", 8192)
+SPA_TOKENS_LEN = _env_bool("UCM_GSA_SFA_LEN", 5120)
+REMAIN_TOKENS = GSA_SPARSE_LEN - SPA_TOKENS_LEN
 PREFETCH_SPACE = 0
 WARMUP_TOPK_LEN = 16
-GSA_SPARSE_LEN = SPA_TOKENS_LEN + REMAIN_TOKENS
 KVCACHE_BUFFER_SIZE = 16
 STREAM_NUM = 1
 PREFETCH_THREAD_NUM = 16
 DEFAULT_TOPK_LEN = 2048
 IS_SHARED_MEMCPY = True
 PREFETCH_TYPE = 0
-MAX_INDEXER_BLOCK_NUM = 17000
+MAX_INDEXER_BLOCK_NUM = 17200
 MAX_SLOTS_BLOCK_NUM = 12000
 INIT_LOCAL_WINDOWS = 5
 LOCAL_WINDOWS_LEN = 1
@@ -76,6 +76,13 @@ VLLM_ASCEND_VERSION = "0.18"
 IS_PERFORMANCE_LOG = True
 
 
+def _tensor_numpy_view(tensor: torch.Tensor):
+    try:
+        return tensor.numpy()
+    except TypeError:
+        return tensor.view(torch.uint8).numpy()
+
+
 class DSAInputStruct:
     def __init__(self, shape, device, dtype):
         self.cpu = torch.zeros(
@@ -84,7 +91,7 @@ class DSAInputStruct:
         self.cpu.fill_(-1)
         self.npu = torch.zeros_like(self.cpu, device=device)
         if dtype != torch.bfloat16:
-            self.np = self.cpu.numpy()
+            self.np = _tensor_numpy_view(self.cpu)
 
     def copy_to_npu(self, n):
         if n == 0:
@@ -112,7 +119,7 @@ class TopkIndices:
         self.cpu.fill_(-1)
         self.npu = torch.zeros_like(self.cpu, device=device)
         if dtype != torch.bfloat16:
-            self.np = self.cpu.numpy()
+            self.np = _tensor_numpy_view(self.cpu)
         self.slice = list(self.npu.unbind(dim=0))
 
     def copy_to_npu(self, n):

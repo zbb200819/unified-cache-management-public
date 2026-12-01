@@ -1103,10 +1103,10 @@ bool GSAPrefetchEngineC::ProcessIndexerInitLoadLayer(std::vector<std::vector<int
     }
     auto* indexerBaseAddr = reinterpret_cast<std::uint8_t*>(mIndexerPtr[layerID]);
     if (indexerBaseAddr == nullptr) {
-        mLogger.log(LogLevel::ERROR,
+        mLogger.log(LogLevel::DEBUG,
                     "[ERROR] IndexerInitLoad indexer base address is nullptr, layerID=%d\n",
                     layerID);
-        return false;
+        return true;
     }
     UC::Detail::TaskDesc task;
     task.reserve(number);
@@ -1187,7 +1187,16 @@ bool GSAPrefetchEngineC::TryAppendInitShard(int i, std::vector<std::vector<int>>
         return true;
     }
     std::vector<void*> tensorAddrs(mStoreTensorCount, nullptr);
-    tensorAddrs[kIndexerTensorIndex] = indexerAddr;
+    const size_t indexerTensorIndex = mISSPAC8 ? 1 : kIndexerTensorIndex;
+    if (indexerTensorIndex < tensorAddrs.size()) {
+        tensorAddrs[kIndexerTensorIndex] = indexerAddr;
+    } else {
+        mLogger.log(LogLevel::ERROR,
+                    "[ERROR] indexerTensorIndex out of range, "
+                    "reqID=%s layerID=%d indexerTensorIndex=%d mStoreTensorCount=%zu\n",
+                    reqID.c_str(), layerID, indexerTensorIndex, tensorAddrs.size());
+        return true;
+    }
     task.emplace_back(UC::Detail::Shard{hashVec[static_cast<size_t>(blockIdx)], shardIndex,
                                         std::move(tensorAddrs)});
     return true;
@@ -1300,11 +1309,11 @@ bool GSAPrefetchEngineC::LoadIndexerLayer(int layerID, size_t& totalNumber)
 {
     auto* indexerBaseAddr = reinterpret_cast<std::uint8_t*>(mIndexerPtr[layerID]);
     if (indexerBaseAddr == nullptr) {
-        mLogger.log(LogLevel::ERROR,
-                    "[ERROR] UCMIndexerLoadAsync indexer base address is nullptr, "
+        mLogger.log(LogLevel::DEBUG,
+                    "UCMIndexerLoadAsync indexer base address is nullptr, "
                     "layerID=%d\n",
                     layerID);
-        return false;
+        return true;
     }
     for (auto it = allNeedLoadBlock.begin(); it != allNeedLoadBlock.end(); ++it) {
         const std::string& reqID = it->first;
@@ -1403,6 +1412,16 @@ bool GSAPrefetchEngineC::BuildIndexerLoadTask(const std::string& reqID, int laye
         /* Same slot-padded addrs contract as the init load: the store's H2D
          * path indexes addrs[i] for every tensorSizes_ slot. */
         std::vector<void*> tensorAddrs(mStoreTensorCount, nullptr);
+        const size_t indexerTensorIndex = mISSPAC8 ? 1 : kIndexerTensorIndex;
+        if (indexerTensorIndex < tensorAddrs.size()) {
+            tensorAddrs[kIndexerTensorIndex] = indexerAddr;
+        } else {
+            mLogger.log(LogLevel::ERROR,
+                        "[ERROR] indexerTensorIndex out of range, "
+                        "reqID=%s layerID=%d indexerTensorIndex=%d mStoreTensorCount=%zu\n",
+                        reqID.c_str(), layerID, indexerTensorIndex, tensorAddrs.size());
+            return false;
+        }
         tensorAddrs[kIndexerTensorIndex] = indexerAddr;
         task.emplace_back(UC::Detail::Shard{hashVec[missBlockIdx], shardIndex,
                                             std::move(tensorAddrs)});

@@ -32,7 +32,7 @@ if hasattr(torch, "npu") and torch.npu.is_available():
     # CUDA/CPU hosts does not raise ModuleNotFoundError.
     import torch_npu
     from vllm_ascend.attention.utils import get_sfa_qsfa_packed_head_dim
-    from vllm_ascend.cpu_binding import CpuAlloc
+    from vllm_ascend.cpu_binding import CpuAlloc, DeviceInfo
     from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 else:
     # Non-Ascend platform: GSA is Ascend-only and must not be selected.
@@ -40,6 +40,7 @@ else:
     get_sfa_qsfa_packed_head_dim = None
     CpuAlloc = None
     AscendDeviceType = None
+    DeviceInfo = None
     get_ascend_device_type = None
 
 # 新增类的import
@@ -537,6 +538,36 @@ class GSAV2(UcmSparseBase):
         else:
             self.li_c8_k_dtype = self.indexer_dtype
             self.li_c8_scale_dtype = None
+        self._update_c8_dtype(vllm_config)
+        
+    def _update_c8_dtype(self, vllm_config: VllmConfig):
+        if self.enable_sparse_li_c8:
+            try:
+                from vllm_ascend.ascend_config import init_ascend_config
+            except ImportError:
+                init_ascend_config = None
+            if init_ascend_config is None:
+                return
+            ascend_config = init_ascend_config(vllm_config)
+            indexer_layers = sorted(set(init_indexer_layer_map(vllm_config)[0]))
+            li_c8_layers = [
+                layer_id
+                for layer_id in indexer_layers
+                if ascend_config.is_sparse_li_c8_layer(
+                    f"model.layers.{layer_id}.self.attn"
+                )
+            ]
+            if len(li_c8_layers) != len(indexer_layers):
+                logger.warning(
+                    "GSA li_c8 disable: vllm-ascend applies li_c8 to only"
+                    "%d/%d inexer layers, but GSA uses a single dtype for"
+                    "all layers buffer.",
+                    len(li_c8_layers),
+                    len(indexer_layers)
+                )
+                self.enable_sparse_li_c8 = False
+                self.li_c8_k_dtype = self.indexer_dtype
+                self.li_c8_scale_dtype = None
 
     def _init_runtime_state(self):
         self.gsa_metadata = None
@@ -628,15 +659,15 @@ class GSAV2(UcmSparseBase):
         self.local_rank = get_world_group().local_rank
         numa_node, cpu_to_bind = self.bind_cpus()
 
-        if cpu_to_bind:
-            try:
-                os.sched_setaffinity(0, set(cpu_to_bind))
-                print(
-                    f"主线程已绑定到 NUMA Node {numa_node} 的 CPU："
-                    f"{sorted(set(cpu_to_bind))[:4]}..."
-                )
-            except Exception as e:
-                print(f"主进程 NUMA CPU 绑定失败： {e}")
+        # if cpu_to_bind:
+        #     try:
+        #         os.sched_setaffinity(0, set(cpu_to_bind))
+        #         print(
+        #             f"主线程已绑定到 NUMA Node {numa_node} 的 CPU："
+        #             f"{sorted(set(cpu_to_bind))[:4]}..."
+        #         )
+        #     except Exception as e:
+        #         print(f"主进程 NUMA CPU 绑定失败： {e}")
 
         log_type = os.getenv("GSA_LOG_TYPE", GSALogger.LOG_TYPE_NORMAL)
         self.log = GSALogger(
@@ -788,9 +819,9 @@ class GSAV2(UcmSparseBase):
         self.cudagraph_capture_sizes = (
             vllm_config.compilation_config.cudagraph_capture_sizes
         )
-        max_graph_bs = max(
-            max(self.cudagraph_capture_sizes), self.max_bs * self.num_spec_tokens
-        )
+        max_graph_bs = self.max_bs * self.num_spec_tokens
+        if self.cudagraph_capture_sizes:
+            max_graph_bs = max(max_graph_bs, max(self.cudagraph_capture_sizes))
         self._init_gsa_dsa_buffers(vllm_config, max_graph_bs)
         self._init_gsa_swap_buffers(max_graph_bs)
         if IS_INDEXER_OFFLOAD:
@@ -875,7 +906,12 @@ class GSAV2(UcmSparseBase):
         )
 
     def bind_cpus(self):
-        binder = CpuAlloc(self.local_rank)
+        if VLLM_ASCEND_VERSION == "0.30.0":
+            device_info = DeviceInfo()
+            npu_id = device_info.running_npu_list[self.local_rank]
+            binder = CpuAlloc(self.local_rank, npu_id)
+        else:
+            binder = CpuAlloc(self.local_rank)
         binder.build_cpu_pools()
         binder.allocate()
         current_npu = binder.device_info.running_npu_list[self.local_rank]
@@ -1214,9 +1250,12 @@ class GSAV2(UcmSparseBase):
                 self.prefetch_engine.prefetch_engine_c.update_indexer_map(
                     req_id, len(req_meta.slab_host_slot) - 1
                 )
+            indexer_layer_ids = list(dict.fromkeys(self.topk_layer_info))
             self.dsa_block_table.np[
                 :, index_in_batch, : req_meta.indexer_sparse_len()
-            ] = req_meta.indexer_block_tables[:, : req_meta.indexer_sparse_len()]
+            ] = req_meta.indexer_block_tables[
+                indexer_layer_ids, : req_meta.indexer_sparse_len()
+            ]
         return req_meta, slots, index_in_batch
 
     def _calc_decode_slot_mapping(self, req_meta, slots, index_in_batch, slot_mapping):
@@ -1876,7 +1915,7 @@ class GSAV2(UcmSparseBase):
         self.req_ids_bs = req_ids
         self.gsa_stats = self.gsa_metadata.gsa_stats
         attn = next(iter(attn_metadata.values()))
-        self.num_padding_reqs = attn.num_input_tokens
+        self.num_padding_reqs = getattr(attn, "num_input_tokens", getattr(attn, "num_actual_tokens", 0))
         self._resolve_batch_dims(attn, req_ids)
         gsa_slot_len = self.get_dsa_input()
         self.get_model_input_all(attn_metadata, gsa_slot_len)
@@ -1890,7 +1929,7 @@ class GSAV2(UcmSparseBase):
         # 供 token 域 buffer（gsa_swap_index 等）参考；actual_sparse_lengths 是
         # req 域，padding 边界用下面的 num_reqs_padded，勿混用。
         self.num_actual_tokens = getattr(
-            attn, "num_actual_tokens", attn.num_input_tokens
+            attn, "num_actual_tokens", getattr(attn, "num_input_tokens", 0)
         )
         # num_reqs_padded: kernel batchSize = len(actual_seq_lengths_query) =
         # len(cum_query_lens)（req 域，图模式含 pad 到 capture size 的空 req）。
@@ -2079,6 +2118,8 @@ class GSAV2(UcmSparseBase):
         if not req_meta.is_last_chunk():
             return
         for layer_id in range(self.layer_num):
+            if self.indexer_k_cache_sparse[layer_id] is None:
+                continue
             # fp8 输入上 torch.mean 不可用（A5 li_c8 cache 为 fp8），先 cast
             # fp32 再求均值；结果回落 cache dtype 存储。对 int8/bf16 无损。
             self.indexer_k_repr[layer_id][req_meta.slab_host_slot] = torch.mean(
@@ -2348,6 +2389,8 @@ class GSAV2(UcmSparseBase):
         self, req_meta, preempt_kv_block, preempt_indexer_block
     ):
         for layer_id in range(self.layer_num):
+            if self.kv_caches[layer_id] is None:
+                continue
             for block_count in range(req_meta.non_ucm_block_count):
                 dump_block = req_meta.req_dump_blocks[block_count]
                 self._slab_preempt_k[dump_block][layer_id].copy_(
@@ -2358,10 +2401,11 @@ class GSAV2(UcmSparseBase):
                         self.kv_caches[layer_id][1][preempt_kv_block[block_count]]
                     )
                 if IS_INDEXER_OFFLOAD and preempt_indexer_block is not None:
+                    indexer_cache = self.indexer_k_cache_sparse[layer_id]
+                    if indexer_cache is None:
+                        continue
                     self.indexer_cache_preempt[dump_block][layer_id].copy_(
-                        self.indexer_k_cache_sparse[layer_id][
-                            preempt_indexer_block[block_count]
-                        ]
+                       indexer_cache[preempt_indexer_block[block_count]]
                     )
 
     def warmup(self):
@@ -2703,7 +2747,7 @@ class GSAV2(UcmSparseBase):
     ):
         """按 vllm-ascend 版本分派块数计算；版本不识别返回 None。"""
         new_computed_block_list = tuple([] for _ in range(len(kv_cache_groups)))
-        if VLLM_ASCEND_VERSION == "0.18":
+        if VLLM_ASCEND_VERSION == "0.18" or VLLM_ASCEND_VERSION == "0.30.0":
             return coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
                 num_tokens=num_slots_sparsed,
@@ -2999,7 +3043,10 @@ class GSAV2(UcmSparseBase):
                 layer_id,
             )
             if IS_INDEXER_OFFLOAD:
-                self.prefetch_engine.prefetch_engine_c.set_kvTensor_Index(
-                    layer_id,
-                    indexer_cache,
-                )
+                if indexer_cache is not None:
+                    self._last_indexer_cache = indexer_cache
+                if getattr(self, "_last_indexer_cache", None) is not None:
+                    self.prefetch_engine.prefetch_engine_c.set_kvTensor_Index(
+                        layer_id,
+                        self._last_indexer_cache,
+                    )

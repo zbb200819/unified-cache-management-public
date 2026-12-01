@@ -34,6 +34,7 @@ The four ``maybe_execute_ucm_sparse_*`` helpers are injected verbatim from the
 
 from __future__ import annotations
 
+import torch
 from types import FunctionType
 
 from ucm.integration.vllm.patch.utils import patch_or_inject, when_imported
@@ -1797,8 +1798,11 @@ def ucm_sparse_request_finished_in_worker(self, request_id: str | int):
     ucm_sparse = get_ucm_sparse()
     ucm_sparse.request_finished_in_worker(request_id)
 
+def _uses_page_strided_kv_layout(self, kv_cache_spec):
+    if getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False):
+        return self._ucm_orig_uses_page_strided_kv_layout(kv_cache_spec)
 
-def _make_patched(mod, fn):
+def _make_patched(mod, fn, *, inference_mode: bool = False):
     _patched = FunctionType(
         fn.__code__,
         vars(mod),
@@ -1808,20 +1812,22 @@ def _make_patched(mod, fn):
     )
     _patched.__annotations__ = fn.__annotations__
     _patched.__kwdefaults__ = fn.__kwdefaults__
+    if inference_mode:
+        _patched = torch.inference_mode()(_patched)
     return _patched
 
 
 @when_imported("vllm_ascend.worker.model_runner_v1")
 def _patch(mod):
     target = mod.NPUModelRunner
-    for name, fn in (
-        ("_prepare_inputs", _prepare_inputs),
-        ("execute_model", execute_model),
-        ("sample_tokens", sample_tokens),
-        ("_build_attention_metadata", _build_attention_metadata),
+    for name, fn, inf_mode in (
+        ("_prepare_inputs", _prepare_inputs, False),
+        ("execute_model", execute_model, True),
+        ("sample_tokens", sample_tokens, True),
+        ("_build_attention_metadata", _build_attention_metadata, False),
     ):
         if hasattr(target, name):
-            _patched = _make_patched(mod, fn)
+            _patched = _make_patched(mod, fn, inference_mode=inf_mode)
             patch_or_inject(target, name, _patched)
             logger.info("UCM GSA NPUModelRunner.%s patch applied", name)
         else:
@@ -1837,3 +1843,11 @@ def _patch(mod):
             _patched = _make_patched(mod, fn)
             patch_or_inject(target, name, _patched)
             logger.info("UCM GSA NPUModelRunner.%s injected", name)
+
+    if hasattr(target, "_uses_page_strided_kv_layout"):
+        target._ucm_orig_uses_page_strided_kv_layout = target._uses_page_strided_kv_layout
+        patch_or_inject(target, "_uses_page_strided_kv_layout",
+                        _make_patched(mod, _uses_page_strided_kv_layout))
+        logger.info("UCM GSA NUPModelRunner._uses_page_strided_kv_layout wrapped")
+    else:
+        logger.info("UCM GSA NUPModelRunner._uses_page_strided_kv_layout not found; packed SFA C8 layout fix skipped")

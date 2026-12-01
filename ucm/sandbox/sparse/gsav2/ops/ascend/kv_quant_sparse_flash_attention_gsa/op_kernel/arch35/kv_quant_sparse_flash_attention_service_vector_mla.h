@@ -19,8 +19,16 @@
 #include "kernel_operator_list_tensor_intf.h"
 #include "lib/matrix/matmul/tiling.h"
 #include "lib/matmul_intf.h"
+#if __has_include("../../common/op_kernel/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h")
 #include "../../../attention/common/op_kernel/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h"
-#include "../../../attention/common/op_kernel/arch35/vf/vf_flashupdate_new.h"
+#else
+#include "../../common/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h"
+#endif
+#if __has_include("../../common/op_kernel/arch35/vf/vf_flashupdate_new.h")
+#include "../../common/op_kernel/arch35/vf/vf_flashupdate_new.h"
+#else
+#include "../../common/arch35/vf/vf_flashupdate_new.h"
+#endif
 
 using namespace AscendC;
 using namespace FaVectorApi;
@@ -133,6 +141,13 @@ private:
     GlobalTensor<int32_t> cuSeqlensQGm;
     GlobalTensor<int32_t> actualSeqLengthsKVGm;
 
+    // GSA_OPT_SCALE_CACHE: register caches for per-token scalar GM  reads
+    int32_t cachedSeqQBoIdx = -1;
+    int32_t cachedSeqQPrefix = 0;
+    int32_t cachedBtBoIdx = -1;
+    int32_t cachedBtBlkIdx = -1;
+    int32_t cachedBtBlkId = 0;
+
     TBuf<> commonTBuf; // common的复用空间
     TQue<QuePosition::VECOUT, 1> stage1OutQue[2]; // 2份表示可能存在pingpong
     TQue<QuePosition::VECIN, 2> stage0InQue; // for v0 input, 2份表示可能存在pingpong
@@ -158,7 +173,12 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>
 {
     int64_t topkBS1Idx = 0;
     if constexpr (LAYOUT_T == QSFA_LAYOUT::TND) {
-        uint64_t actualSeqQPrefixSum = runInfo.boIdx == 0 ? 0 : cuSeqlensQGm.GetValue(runInfo.boIdx - 1);
+        // GSA_OPT_SCALE_CACHE: boIdx is constant per task; read prefix once
+        if (runInfo.boIdx != cachedSeqQBoIdx) {
+            cachedSeqQPrefix = (runInfo.boIdx == 0) ? 0 : cuSeqlensQGm.GetValue(runInfo.boIdx - 1);
+            cachedSeqQBoIdx = runInfo.boIdx;
+        }
+        uint64_t actualSeqQPrefixSum = static_cast<uint64_t>(cachedSeqQPrefix);
         topkBS1Idx += (actualSeqQPrefixSum + runInfo.s1oIdx) * constInfo.sparseBlockCount; // T, N2(1), K
     } else {
         topkBS1Idx += runInfo.boIdx * constInfo.s1Size * constInfo.sparseBlockCount +
@@ -190,8 +210,13 @@ TEMPLATES_DEF_NO_DEFAULT __aicore__ inline int64_t QSFAVectorService<TEMPLATE_AR
     if constexpr (isPa) {
         int64_t blkTableIdx = s2Idx / blockSize;
         int64_t blkTableOffset = s2Idx % blockSize;
-        realkeyOffset = blockTableGm.GetValue(runInfo.boIdx * maxBlockNumPerBatch + blkTableIdx) *
-            static_cast<int64_t>(blockSize) * constInfo.dSizeVInput +
+        // GSA_OPT_SCALE_CACHE: consecutive tokens usually share a block; cache last lookup
+        if (runInfo.boIdx != cachedBtBoIdx || blkTableIdx != cachedBtBlkIdx) {
+            cachedBtBlkIdx = blockTableGm.GetValue(runInfo.boIdx * maxBlockNumPerBatch + blkTableIdx);
+            cachedBtBoIdx = runInfo.boIdx;
+            cachedBtBlkIdx = blkTableIdx;
+        }
+        realkeyOffset = cachedBtBlkIdx * static_cast<int64_t>(blockSize) * constInfo.dSizeVInput +
             blkTableOffset * constInfo.dSizeVInput; // BlockNum, BlockSize, N(1), D
     } else {
         if constexpr (LAYOUT_T == QSFA_LAYOUT::BSND) {
