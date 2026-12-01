@@ -1800,7 +1800,8 @@ def ucm_sparse_request_finished_in_worker(self, request_id: str | int):
 
 def _uses_page_strided_kv_layout(self, kv_cache_spec):
     if getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False):
-        return self._ucm_orig_uses_page_strided_kv_layout(kv_cache_spec)
+        return False
+    return self._ucm_orig_uses_page_strided_kv_layout(kv_cache_spec)
 
 def _make_patched(mod, fn, *, inference_mode: bool = False):
     _patched = FunctionType(

@@ -2118,7 +2118,7 @@ class GSAV2(UcmSparseBase):
         if not req_meta.is_last_chunk():
             return
         for layer_id in range(self.layer_num):
-            if self.indexer_k_cache_sparse[layer_id] is None:
+            if self.kv_caches[layer_id] is None:
                 continue
             # fp8 输入上 torch.mean 不可用（A5 li_c8 cache 为 fp8），先 cast
             # fp32 再求均值；结果回落 cache dtype 存储。对 int8/bf16 无损。
