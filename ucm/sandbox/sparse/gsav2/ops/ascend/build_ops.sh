@@ -84,7 +84,7 @@ function prepare_common_deps()
                     "/usr/local/Ascend/cann-9.1.0" \
                     "/usr/local/Ascend/cann-9.2.1"; do
             candidate="${base}/opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/common"
-            if [ -n "${base}" ] && { [ -f "${candidate}/buffer.h" ] || [ -f "${candidate}/atvoss/util/buffer.h"]; }; then
+            if [ -n "${base}" ] && { [ -f "${candidate}/buffer.h" ] || [ -f "${candidate}/atvoss/util/buffer.h" ]; }; then
                 CANN_COMMON="${candidate}"
                 break
             fi
@@ -117,7 +117,7 @@ function prepare_common_deps()
         ["FixpipeOut.h"]="op_kernel"
         ["matmul.h"]="op_kernel"
         ["offset_calculator.h"]="op_kernel"
-        ["memcopy.h"]="op_kernel"
+        ["memcopy"]="op_kernel"
     )
     if [[ "${ascend_compute_unit}" == *"ascend950"* ]]; then
         required_files+=("arch35/vf")
@@ -154,13 +154,14 @@ function prepare_common_deps()
                 exit 1
             fi
         done
-        if [ -d "${CANN_COMMON}/memcpy" ]; then
+        if [ -d "${CANN_COMMON}/memcopy" ]; then
             cp -rf "${CANN_COMMON}/memcopy" "${COMMON_DST}/"
-        elif [ -d "${CANN_COMMON}/op_kernel/memcpy" ]; then
+        elif [ -d "${CANN_COMMON}/op_kernel/memcopy" ]; then
             cp -rf "${CANN_COMMON}/op_kernel/memcopy" "${COMMON_DST}/"
         else
             log "ERROR: Cannot find memcopy dir"
             exit 1
+        fi
     fi
 }
 
