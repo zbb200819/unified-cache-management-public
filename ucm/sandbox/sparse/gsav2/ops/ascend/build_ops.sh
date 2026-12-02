@@ -118,6 +118,7 @@ function prepare_common_deps()
         ["matmul.h"]="op_kernel"
         ["offset_calculator.h"]="op_kernel"
         ["memcopy"]="op_kernel"
+        ["arch35/vf"]="op_kernel"
     )
     if [[ "${ascend_compute_unit}" == *"ascend950"* ]]; then
         required_files+=("arch35/vf")
@@ -142,6 +143,21 @@ function prepare_common_deps()
     if [[ "${ascend_compute_unit}" == *"ascend950"* ]]; then
         # A5 的 QSFA/Lightning 依赖还会递归引用 attn_buffer、arch_info 等头文件。
         cp -rf "${CANN_COMMON}/." "${COMMON_DST}/"
+
+        if [ -d "${CANN_COMMON}/op_kernel" ]; then
+            cp -rf "${CANN_COMMON}/op_kernel/." "${COMMON_DST}/"
+        fi 
+
+        if [ ! -f "${CANN_COMMON}/attn_buffer.h" ] && [ -d "${CURRENT_DIR}/common_extra" ]; then
+            cp -rf "${CURRENT_DIR}/common_extra/." "${COMMON_DST}/"
+        fi
+
+        VF_HEADER="${COMMON_DST}/arch35/vf/vf_mul_sel_softmaxflashv2_cast_nz_sfa.h"
+        if [ -f "${VF_HEADER}" ] && grep -q "vselrIndexesBuf" "${VF_HEADER}"; then
+            echo '#define QSFA_CANN_HAS_VSELR 1' > "${COMMON_DST}/qsfa_cann_compat.h"
+        else
+            echo '#define QSFA_CANN_HAS_VSELR 0' > "${COMMON_DST}/qsfa_cann_compat.h"
+        fi
     else
         for file in "${common_files[@]}"; do
             local subdir="${scatter_map[$file]:-}"

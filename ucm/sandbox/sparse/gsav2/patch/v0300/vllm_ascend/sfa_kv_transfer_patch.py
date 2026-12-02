@@ -242,51 +242,39 @@ def forward(
     # NPUModelRunner._build_attention_metadata using the 0.23.0 builder
     # formula (any query longer than decode_threshold).
     has_prefill = attn_metadata.has_prefill
+    if gsa_active:
+        if self.uses_packed_sfa_main_cache:
+            dsa_k_cache_idx = 1
+            dsa_k_scale_cache_idx = 2
+        else:
+            dsa_k_cache_idx = 2
+            dsa_k_scale_cache_idx = 3
+        k_cache = kv_cache[0]
+        v_cache = kv_cache[0] if self.uses_packed_sfa_main_cache else kv_cache[1]
+        vllm_indexer_cache = kv_cache[dsa_k_cache_idx] if self.has_indexer else None
+        dsa_k_scale_cache = (
+            getattr(self, "dsa_k_scale", None)
+            if self.enable_sparse_li_c8
+            else None
+        )
+        vllm_indexer_scale_cache = (
+            kv_cache[dsa_k_scale_cache_idx] if self.enable_sparse_li_c8 else None
+        )
+        _, _, _, _ = maybe_execute_sparse_attention_begin(
+            None,
+            k_cache,
+            v_cache,
+            layer_name,
+            get_forward_context(),
+            indexer_cache=getattr(self, "dsa_k_cache", None),
+            indexer_scale=dsa_k_scale_cache,
+            vllm_indexer_cache=vllm_indexer_cache,
+            vllm_indexer_scale=vllm_indexer_scale_cache,
+            has_indexer=self.has_indexer,
+            use_li_c8=self.enable_sparse_li_c8,
+        )
     if gsa_active and self.runtime_has_indexer:
-        # ============ GSA top-k section (v0230 semantics) ============
-        # (1) Begin hook: launch the layer's GSA sparse-attention
-        # orchestration before this layer's k write (prefill steps only,
-        # matching dev). The composed cache tuple places the indexer
-        # k/scale caches at (1, 2) with a packed main cache (C8/TQ4) or
-        # (2, 3) with split k/v -- the same derivation the 0.23.0 forward
-        # used. ``self.dsa_k_cache`` aliases the indexer backend's
-        # per-layer cache (sfa_v1_patch._make_gsa_aware_init).
-        if has_prefill:
-            if self.uses_packed_sfa_main_cache:
-                dsa_k_cache_idx = 1
-                dsa_k_scale_cache_idx = 2
-            else:
-                dsa_k_cache_idx = 2
-                dsa_k_scale_cache_idx = 3
-            k_cache = kv_cache[0]
-            v_cache = kv_cache[0] if self.uses_packed_sfa_main_cache else kv_cache[1]
-            vllm_indexer_cache = kv_cache[dsa_k_cache_idx] if self.has_indexer else None
-            dsa_k_scale_cache = self.dsa_k_scale if self.enable_sparse_li_c8 else None
-            vllm_indexer_scale_cache = (
-                kv_cache[dsa_k_scale_cache_idx] if self.enable_sparse_li_c8 else None
-            )
-            _, _, _, _ = maybe_execute_sparse_attention_begin(
-                None,
-                k_cache,
-                v_cache,
-                layer_name,
-                get_forward_context(),
-                indexer_cache=self.dsa_k_cache,
-                indexer_scale=dsa_k_scale_cache,
-                vllm_indexer_cache=vllm_indexer_cache,
-                vllm_indexer_scale=vllm_indexer_scale_cache,
-                has_indexer=self.has_indexer,
-                use_li_c8=self.enable_sparse_li_c8,
-            )
-
-        # (2) One unified indexer call: k path + DSA cache write + top-k.
-        # The patched backend forward (indexer_patch.py) computes the k
-        # path, persists it into the per-layer dsa_k_cache (raw dsa slot
-        # mapping) and runs the selection whose device-op dispatch routes
-        # to the DSA caches via ``sfa_impl`` (device_op_patch.py), so no
-        # inline k-path recompute is needed here. The GSA routing fields
-        # are copied onto the indexer metadata first
-        # (sfa_v1_patch._prepare_indexer_metadata).
+        
         assert k_hidden_states is not None
         assert indexer_attn_metadata is not None
         self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
@@ -488,7 +476,7 @@ def forward(
                     actual_seq_lengths_key,
                 )
 
-    if gsa_active and has_prefill and has_local_query:
+    if gsa_active and has_local_query:
         # ============ GSA finished hook (v0230 semantics) ============
         # Prefill steps that produced attention output only, matching the
         # in-tree ucm-v0300 gate.

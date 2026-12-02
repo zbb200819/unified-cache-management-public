@@ -302,6 +302,7 @@ def apply_all_patches() -> None:
                     import ucm.sandbox.sparse.gsav2.patch.v0300.vllm.mla_attention_patch
                     import ucm.sandbox.sparse.gsav2.patch.v0300.vllm.sched_output_patch
                     import ucm.sandbox.sparse.gsav2.patch.v0300.vllm.scheduler_patch
+                    import ucm.sandbox.sparse.gsav2.patch.v0300.vllm.ucm_connector_layout_patch
                 else:
                     logger.info(
                         "UCM GSA vllm patches skipped (ENABLE_GSA_PATCH is not set)."

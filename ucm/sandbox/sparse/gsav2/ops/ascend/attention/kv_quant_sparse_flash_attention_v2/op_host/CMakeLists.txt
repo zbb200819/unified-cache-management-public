@@ -27,6 +27,8 @@ target_sources(optiling PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../kv_quant_sparse_flash_attention/op_host/kv_quant_sparse_flash_attention_tiling.cpp
 )
 
+target_compile_definitions(optiling PRIVATE QSFA_V2_BUILD=1)
+
 target_sources(opsproto PRIVATE
     kv_quant_sparse_flash_attention_v2_infershape.cpp
 )

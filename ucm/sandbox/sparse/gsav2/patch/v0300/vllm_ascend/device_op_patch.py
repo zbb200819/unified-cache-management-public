@@ -264,6 +264,18 @@ def _execute_kv_quant_sparse_flash_attention_vllm(
     schema 中位于 optional args 之前（见 torch_binding.cpp:223-235），用
     keyword 传递以避免位置依赖。
     """
+
+    if actual_sparse_lengths is not None:
+        if actual_sparse_lengths.dim() > 1:
+            layer_id = int(getattr(sfa_impl, "layer_id", 0))
+            if layer_id >= actual_sparse_lengths.shape[0]:
+                layer_id = 0
+            actual_sparse_lengths = actual_sparse_lengths[layer_id]
+        
+        batch_size = actual_seq_lengths_query.shape[0]
+        if actual_sparse_lengths.shape[0] != batch_size:
+            actual_sparse_lengths = actual_sparse_lengths[:batch_size]
+
     query = torch.cat([ql_nope, q_pe], dim=-1).contiguous()
     result = torch.ops._C_gsa.npu_kv_quant_sparse_flash_attention_gsa(
         query=query,

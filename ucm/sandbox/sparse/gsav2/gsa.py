@@ -1,6 +1,7 @@
 import copy
 import enum
 import hashlib
+import inspect
 import math
 import os
 import pathlib
@@ -519,7 +520,15 @@ class GSAV2(UcmSparseBase):
         if not self.enable_sparse_sfa_c8:
             self.dtype = vllm_config.model_config.dtype
         elif is_a5:
-            self.dtype = torch.float8_e4m3fn
+            from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+
+            cache_dtype = getattr(vllm_config.cache_config, "cache_dtype", None)
+            if cache_dtype in ("int8", "fp8", "fp8_e4m3", "mxfp8"):
+                self.dtype = kv_cache_dtype_str_to_dtype(
+                    cache_dtype, vllm_config.model_config
+                )
+            else:
+                self.dtype = torch.float8_e4m3fn
             self.c8_k_scale_cache_dtype = torch.float32
         else:
             self.dtype = torch.int8
@@ -558,16 +567,25 @@ class GSAV2(UcmSparseBase):
                 )
             ]
             if len(li_c8_layers) != len(indexer_layers):
-                logger.warning(
-                    "GSA li_c8 disable: vllm-ascend applies li_c8 to only"
-                    "%d/%d inexer layers, but GSA uses a single dtype for"
-                    "all layers buffer.",
-                    len(li_c8_layers),
-                    len(indexer_layers)
-                )
-                self.enable_sparse_li_c8 = False
-                self.li_c8_k_dtype = self.indexer_dtype
-                self.li_c8_scale_dtype = None
+                if IS_INDEXER_OFFLOAD:
+                    logger.warning(
+                        "GSA li_c8 disable: vllm-ascend applies li_c8 to only"
+                        "%d/%d inexer layers, but GSA uses a single dtype for"
+                        "all layers buffer.",
+                        len(li_c8_layers),
+                        len(indexer_layers)
+                    )
+                    self.enable_sparse_li_c8 = False
+                    self.li_c8_k_dtype = self.indexer_dtype
+                    self.li_c8_scale_dtype = None
+                else:
+                    logger.warning(
+                        "GSA li_c8 disable: vllm-ascend applies li_c8 to only"
+                        "%d/%d inexer layers; keep per-layer li_c8"
+                        " (indexer offload disabled).",
+                        len(li_c8_layers),
+                        len(indexer_layers)
+                    )
 
     def _init_runtime_state(self):
         self.gsa_metadata = None
@@ -906,12 +924,12 @@ class GSAV2(UcmSparseBase):
         )
 
     def bind_cpus(self):
-        if VLLM_ASCEND_VERSION == "0.30.0":
+        try:
+            binder = CpuAlloc(self.local_rank)
+        except TypeError:
             device_info = DeviceInfo()
             npu_id = device_info.running_npu_list[self.local_rank]
             binder = CpuAlloc(self.local_rank, npu_id)
-        else:
-            binder = CpuAlloc(self.local_rank)
         binder.build_cpu_pools()
         binder.allocate()
         current_npu = binder.device_info.running_npu_list[self.local_rank]
@@ -1202,6 +1220,7 @@ class GSAV2(UcmSparseBase):
         )
         if not has_indexer:
             return query, key, value, output
+        use_li_c8 = bool(use_li_c8) and self.enable_sparse_li_c8
         indexer_tmp = (
             self.indexer_pc_dump_tmp_c8 if use_li_c8 else self.indexer_pc_dump_tmp
         )
@@ -1791,6 +1810,7 @@ class GSAV2(UcmSparseBase):
 
     def _dump_indexer_blocks(self, layer_id: int, use_li_c8: bool):
         """本步 dump 的 indexer 块 gather 到临时区、scatter 回填 kv_caches。"""
+        use_li_c8 = bool(use_li_c8) and self.enable_sparse_li_c8
         if use_li_c8:
             indexer_tmp = self.indexer_pc_dump_tmp_c8
         else:
@@ -2728,7 +2748,16 @@ class GSAV2(UcmSparseBase):
             or gsa_preempted_flag
         ):
             return None
-        coordinator.allocate_new_blocks(request.request_id, num_slots_sparsed, 0)
+        if "num_tokens_main_model" in inspect.signature(
+            coordinator.allocate_new_blocks
+        ).parameters:
+            coordinator.allocate_new_blocks(
+                request.request_id,
+                num_slots_sparsed,
+                num_slots_sparsed,
+            )
+        else:
+            coordinator.allocate_new_blocks(request.request_id, num_slots_sparsed, 0)
         blocks = coordinator.single_type_managers[0].req_to_blocks[request.request_id]
         return KVCacheBlocks(tuple([blocks]))
 
@@ -2747,7 +2776,21 @@ class GSAV2(UcmSparseBase):
     ):
         """按 vllm-ascend 版本分派块数计算；版本不识别返回 None。"""
         new_computed_block_list = tuple([] for _ in range(len(kv_cache_groups)))
-        if VLLM_ASCEND_VERSION == "0.18" or VLLM_ASCEND_VERSION == "0.30.0":
+        params = inspect.signature(
+            coordinator.get_num_blocks_to_allocate
+        ).parameters
+        if "num_local_computed_tokens" in params:
+            return coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id,
+                num_tokens=num_slots_sparsed,
+                new_computed_blocks=new_computed_block_list,
+                num_encoder_tokens=0,
+                total_computed_tokens=0,
+                num_local_computed_tokens=0,
+                num_tokens_main_model=num_slots_sparsed,
+            )
+
+        if "num_tokens_main_model" in params:
             return coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
                 num_tokens=num_slots_sparsed,
@@ -2757,7 +2800,7 @@ class GSAV2(UcmSparseBase):
                 num_tokens_main_model=num_slots_sparsed,
             )
 
-        if VLLM_ASCEND_VERSION == "0.13":
+        if "num_encoder_tokens" in params:
             return coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
                 num_tokens=num_slots_sparsed,

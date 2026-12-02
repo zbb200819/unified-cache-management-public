@@ -2362,8 +2362,10 @@ ge::graphStatus QSFAInfoParser::Parse(QSFATilingInfo& qsfaInfo)
     return ge::GRAPH_SUCCESS;
 }
 
+#ifndef QSFA_V2_BUILD
 IMPL_OP_OPTILING(KvQuantSparseFlashAttention)
     .Tiling(TilingKvQuantSparseFlashAttention)
     .TilingParse<KvQuantSparseFlashAttentionCompileInfo>(TilingPrepareForKvQuantSparseFlashAttention);
+#endif
 } // namespace qsfa
 } // namespace optiling
