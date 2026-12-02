@@ -258,6 +258,20 @@ def _execute_sparse_flash_attention_process(
     return output
 
 
+def _make_a5_native_fused_preprocess(orig):
+
+    def _fused_preprocess_type(self):
+        from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
+
+        if (
+            getattr(self, "enable_sparse_sfa_c8", False)
+            and get_ascend_device_type() == AscendDeviceType.A5
+        ):
+            return None
+        return orig(self)
+    
+    return _fused_preprocess_type
+
 def _make_patched(mod, fn):
     _patched = FunctionType(
         fn.__code__,
@@ -371,6 +385,16 @@ def _patch(mod):
         _patched = _make_patched(mod, _prepare_indexer_metadata)
         patch_or_inject(target, "_prepare_indexer_metadata", _patched)
         logger.info("UCM GSA AscendSFAImpl._prepare_indexer_metadata patch applied")
+
+    if hasattr(target, "_fused_preprocess_type"):
+        replacement = _make_a5_native_fused_preprocess(
+            target._fused_preprocess_type
+        )
+        _patched = _make_patched(mod, replacement)
+        patch_or_inject(target, "_fused_preprocess_type", _patched)
+        logger.info(
+            "UCM GSA AscendSFAImpl._fused_preprocess_type A5-native patch applied"
+        )
 
     if hasattr(target, "_execute_sparse_flash_attention_process"):
         _patched = _make_patched(mod, _execute_sparse_flash_attention_process)
