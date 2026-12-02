@@ -31,7 +31,7 @@
 #endif
 
 #if QSFA_CANN_HAS_VSELR
-#define QSFA_VSELR_ARG vselrIndexesBuf
+#define QSFA_VSELR_ARG vselrIndexesBuf,
 #else
 #define QSFA_VSELR_ARG
 #endif
@@ -712,15 +712,15 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec1SoftmaxDispa
     if (qsfaRunInfo.s2LoopCount == 0 && !isSinks) {
         if (likely(qsfaRunInfo.s2RealSize == 128)) { // s2RealSize等于128分档, VF内常量化减少if判断
             ProcessVec1Vf<T, Q_T, false, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
-                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG, qsfaRunInfo.halfMRealSize,
+                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG qsfaRunInfo.halfMRealSize,
                 qsfaRunInfo.s2RealSize, static_cast<T>(qsfaConstInfo.softmaxScale), negativeFloatScalar);
         } else if (qsfaRunInfo.s2RealSize <= 64) { // s2RealSize小于等于64分档, VF内常量化减少if判断
             ProcessVec1Vf<T, Q_T, false, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
-                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG, qsfaRunInfo.halfMRealSize,
+                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG qsfaRunInfo.halfMRealSize,
                 qsfaRunInfo.s2RealSize, static_cast<T>(qsfaConstInfo.softmaxScale), negativeFloatScalar);
         } else if (qsfaRunInfo.s2RealSize < 128) { // s2RealSize小于128分档, VF内常量化减少if判断
             ProcessVec1Vf<T, Q_T, false, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
-                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG, qsfaRunInfo.halfMRealSize,
+                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG qsfaRunInfo.halfMRealSize,
                 qsfaRunInfo.s2RealSize, static_cast<T>(qsfaConstInfo.softmaxScale), negativeFloatScalar);
         }
     } else {
@@ -737,15 +737,15 @@ __aicore__ inline void QSFAVectorService<TEMPLATE_ARGS>::ProcessVec1SoftmaxDispa
 #endif
         if (likely(qsfaRunInfo.s2RealSize == 128)) { // s2RealSize等于128分档, VF内常量化减少if判断
             ProcessVec1Vf<T, Q_T, true, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::EQ_128_SFA>(
-                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG, qsfaRunInfo.halfMRealSize,
+                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG qsfaRunInfo.halfMRealSize,
                 qsfaRunInfo.s2RealSize, static_cast<T>(qsfaConstInfo.softmaxScale), negativeFloatScalar);
         } else if (qsfaRunInfo.s2RealSize <= 64) { // s2RealSize小于等于64分档, VF内常量化减少if判断
             ProcessVec1Vf<T, Q_T, true, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_0_AND_LTE_64_SFA>(
-                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG, qsfaRunInfo.halfMRealSize,
+                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG qsfaRunInfo.halfMRealSize,
                 qsfaRunInfo.s2RealSize, static_cast<T>(qsfaConstInfo.softmaxScale), negativeFloatScalar);
         } else if (qsfaRunInfo.s2RealSize < 128) { // s2RealSize小于128分档, VF内常量化减少if判断
             ProcessVec1Vf<T, Q_T, true, s1BaseSize, s2BaseSize, FaVectorApi::OriginNRange::GT_64_AND_LTE_128_SFA>(
-                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG, qsfaRunInfo.halfMRealSize,
+                stage1CastTensor, mmRes, sumUb, maxUb, maxUb, apiTmpBuffer, QSFA_VSELR_ARG qsfaRunInfo.halfMRealSize,
                 qsfaRunInfo.s2RealSize, static_cast<T>(qsfaConstInfo.softmaxScale), negativeFloatScalar);
         }
     }
