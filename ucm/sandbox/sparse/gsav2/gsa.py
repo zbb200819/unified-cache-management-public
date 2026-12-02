@@ -570,7 +570,7 @@ class GSAV2(UcmSparseBase):
                 if IS_INDEXER_OFFLOAD:
                     logger.warning(
                         "GSA li_c8 disable: vllm-ascend applies li_c8 to only"
-                        "%d/%d inexer layers, but GSA uses a single dtype for"
+                        "%d/%d indexer layers, but GSA uses a single dtype for"
                         "all layers buffer.",
                         len(li_c8_layers),
                         len(indexer_layers)
@@ -581,7 +581,7 @@ class GSAV2(UcmSparseBase):
                 else:
                     logger.warning(
                         "GSA li_c8 disable: vllm-ascend applies li_c8 to only"
-                        "%d/%d inexer layers; keep per-layer li_c8"
+                        "%d/%d indexer layers; keep per-layer li_c8"
                         " (indexer offload disabled).",
                         len(li_c8_layers),
                         len(indexer_layers)

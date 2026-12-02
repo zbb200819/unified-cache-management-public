@@ -5,10 +5,10 @@ logger = init_logger(__name__)
 
 def _make_build_ascend_layout(orig):
     def _build_ascend_layout(self, kvcaches):
-        original_colletc = self._collect_role_tensors
+        original_collect = self._collect_role_tensors
 
         def _collect_scoped(kvcaches, tensor_infos):
-            layer_tensors = original_colletc(kvcaches, tensor_infos)
+            layer_tensors = original_collect(kvcaches, tensor_infos)
             if not layer_tensors:
                 return layer_tensors
             has_separate_indexer = any(
@@ -19,7 +19,7 @@ def _make_build_ascend_layout(orig):
                 return layer_tensors
             from ucm.integration.vllm.ucm_connector import _get_sparse_c8_flags
 
-            sfa_c8, _= _get_sparse_c8_flags(self._vllm_config)
+            sfa_c8, _ = _get_sparse_c8_flags(self.vllm_config)
             base_tensor_count = 1 if sfa_c8 else 2
             for layer_id, entry in layer_tensors.items():
                 attention = entry.get("attention")
@@ -28,29 +28,29 @@ def _make_build_ascend_layout(orig):
                     entry["attention"] = tuple(attention[:base_tensor_count])
                     logger.info(
                         "Ascend Shared Indexer layer %s legacy extras alias "
-                        "the separate indexer cache; dropped %s alias ",
+                        "the separate indexer cache; dropping %d alias "
                         "tensor(s).",
                         layer_id,
-                        dropped
+                        dropped,
                     )
             return layer_tensors
-        
+
         self._collect_role_tensors = _collect_scoped
         try:
             return orig(self, kvcaches)
         finally:
             del self._collect_role_tensors
-    
+
     return _build_ascend_layout
 
 
 @when_imported("ucm.integration.vllm.ucm_connector")
 def _patch(mod):
     target = getattr(mod, "SharedIndexerKVCacheLayout", None)
-    if target is not None or not hasattr(mod, "_build_ascend_layout"):
+    if target is None or not hasattr(target, "_build_ascend_layout"):
         logger.warning(
             "Skip UCM Shared Indexer layout patch: "
-            "SHaredIndexerKVCacheLayout._build_ascend_layout missing"
+            "SharedIndexerKVCacheLayout._build_ascend_layout missing"
         )
         return
     if not hasattr(target, "_collect_role_tensors"):
