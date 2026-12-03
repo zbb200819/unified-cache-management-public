@@ -219,8 +219,7 @@ struct LastChunkSourceBlock {
     const std::byte* vBase{nullptr};
 };
 
-struct  PendingLastChunkMove
-{
+struct PendingLastChunkMove {
     std::vector<int> moveMap;
     std::vector<int> blockTable;
     std::vector<LastChunkSourceBlock> sourceBlocks;

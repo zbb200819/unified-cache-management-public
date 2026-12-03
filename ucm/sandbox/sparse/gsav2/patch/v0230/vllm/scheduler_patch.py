@@ -911,11 +911,11 @@ def schedule(self) -> SchedulerOutput:
         if getattr(ucm, "is_decode_node", False):
             for _rid in self.finished_req_ids:
                 ucm.free_indexer_slots(_rid)
-            ucm.sync_scheduler_state(scheduler_output, self.requests)
+            ucm.sync_scheduler_stats(scheduler_output, self.requests)
             scheduler_output.req_indexer_slots = ucm.allocate_indexer_slots(
                 scheduler_output, self.requests
             )
-            scheduler_output.gsa_is_prefetch_token = ucm.get_gsa_is_prefetch_token(scheduler_output)
+            scheduler_output.gsa_is_prefetch_token = ucm.get_is_prefetch_token(scheduler_output)
             scheduler_output.req_block_hashes = ucm.collect_block_hashes(
                 scheduler_output, self.requests, self.connector
             )

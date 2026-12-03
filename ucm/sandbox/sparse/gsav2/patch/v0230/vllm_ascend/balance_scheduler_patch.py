@@ -99,18 +99,18 @@ def _make_gsa_aware_schedule(orig_schedule):
             if getattr(ucm, "is_decode_node", False):
                 for _rid in self.finished_req_ids:
                     ucm.free_indexer_slots(_rid)
-                ucm.sync_scheduler_state(out, self.requests)
+                ucm.sync_scheduler_stats(out, self.requests)
                 out.req_indexer_slots = ucm.allocate_indexer_slots(
                     out, self.requests
                 )
-                out.gsa_is_prefetch_token = ucm.get_gsa_is_prefetch_token(out)
+                out.gsa_is_prefetch_token = ucm.get_is_prefetch_token(out)
                 out.req_block_hashes = ucm.collect_block_hashes(
                     out, self.requests, self.connector
                 )
                 out.gsa_collect_meta = ucm.build_gsa_collect_meta(
                     out, self.requests, out.gsa_is_prefetch_token
                 )
-            out._gsa_sched_done = True
+                out._gsa_sched_done = True
         return out
 
     schedule.__annotations__ = orig_schedule.__annotations__

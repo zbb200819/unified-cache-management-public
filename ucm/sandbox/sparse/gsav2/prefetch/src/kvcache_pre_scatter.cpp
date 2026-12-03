@@ -1608,7 +1608,7 @@ void GSAPrefetchEngineC::SetPrefetchStatusShm(uintptr_t statusShmPtr, int rank, 
 
 void GSAPrefetchEngineC::MarkPrefetchStatus(uint64_t done)
 {
-    if (mPrefetchStatusRank == 0 || mPrefetchStatusRank < 0) { return; }
+    if (mPrefetchStatusShm == 0 || mPrefetchStatusRank < 0) { return; }
     auto* p = reinterpret_cast<uint64_t*>(mPrefetchStatusShm +
                                           static_cast<uintptr_t>(mPrefetchStatusRank) * 8);
     __atomic_store_n(p, done, __ATOMIC_RELEASE);

@@ -97,7 +97,7 @@ from ucm.sparse.utils import (
 # GSA v2-specific threshold, kept in the sandbox instead of ucm.sparse.utils
 # (whose legacy default is 8400). Configurable via env var.
 SEG_PREFILL_THRESHOLD = int(os.environ.get("UCM_GSA_SEG_PREFILL_THRESHOLD", "32768"))
-IS_SCHED_COLLECT = os.environ.get("UCM_GSA_SCHED_COLLECT", "1") == "1"
+IS_SCHED_COLLECT = os.environ.get("UCM_GSA_SCHED_COLLECT", "0") == "1"
 IS_SCHED_PREFETCH_STATUS = os.environ.get("UCM_GSA_SCHED_PREFETCH_STATUS", "1") == "1"
 IS_ASYNC_PREFETCH_STATUS = os.environ.get("UCM_GSA_ASYNC_PREFETCH_STATUS", "1") == "1"
 IS_LAST_CHUNK_BATCH= os.environ.get("UCM_GSA_LAST_CHUNK_BATCH", "1") == "1"
@@ -336,7 +336,7 @@ class GSAReqStat:
         ) // self.block_size
 
         if block_hashes is not None:
-            self.block_hashes = block_hashes
+            self.block_hashes = list(block_hashes)
         else:
             hash_request = GSAHashRequest(add_req_state.prompt_token_ids)
             self.set_block_hashes(hash_request)
@@ -432,7 +432,7 @@ class GSAMetaData(UcmSparseMetadata):
         input_batch,
         prefetch_engine,
         preempt_req_output_tokens,
-        req_block_hashes=None
+        req_block_hashes=None,
     ) -> None:
         req_block_hashes = req_block_hashes or {}
         for _, req_id in enumerate(scheduler_output.scheduled_cached_reqs.req_ids):
@@ -676,12 +676,12 @@ class GSAV2(UcmSparseBase):
 
     def _init_scheduler_state(self):
         self.indexer_cpu_shared_pool = GSASharedCPUPool(self.indexer_sparse_num_all)
-        self._sched_index_slots: Dict[ReqType, List[int]] = {}
+        self._sched_indexer_slots: Dict[ReqType, List[int]] = {}
         self._sched_block_hashes: Dict[ReqType, List[bytes]] = {}
         self.prefetch_status_sm = None
         self._prefetch_sm_attach_tried = False
 
-    def _ensure_prefetch_status_shm(self):
+    def _ensure_prefetch_status_sm(self):
         if self.prefetch_status_sm is not None or self._prefetch_sm_attach_tried:
             return self.prefetch_status_sm
         self._prefetch_sm_attach_tried = True
@@ -1625,7 +1625,7 @@ class GSAV2(UcmSparseBase):
         seq_lens = list(meta["seq_lens"])
         use_req_ids = list(meta["use_req_ids"])
         req_cnt = meta["req_cnt"]
-        use_tokens_ptr = []
+        use_tokens_ptrs = []
         for cnt_idx, req_id in enumerate(use_req_ids):
             req_meta = self.gsa_metadata.gsa_stats[req_id]
             index_in_batch = req_meta.index_in_batch
@@ -1636,10 +1636,10 @@ class GSAV2(UcmSparseBase):
                 self.prefetch_engine.prefetch_engine_c.set_topk_indices(
                     req_id, req_meta.prefetch_use_token.cpu
                 )
-            use_tokens_ptr.append(req_meta.use_tokens.ptr)
+            use_tokens_ptrs.append(req_meta.use_tokens.ptr)
             self.select_block_index.np[cnt_idx] = index_in_batch
             self.actual_sparse_lengths.np[:, index_in_batch] = self.sfa_layer_win
-        self._pre_swap_tokens_all(use_tokens_ptr, seq_lens, swap_pairs, use_req_ids)
+        self._pre_swap_tokens_all(use_tokens_ptrs, seq_lens, swap_pairs, use_req_ids)
         return req_cnt, 0.0, 0.0
 
     def _debug_compare_collect(self, meta):
@@ -1653,14 +1653,15 @@ class GSAV2(UcmSparseBase):
                 continue
             if rm.is_last_chunk():
                 need = min(rm.num_scheduled_tokens, WARMUP_TOPK_LEN)
-                warmup.append([list(range(ql[idx+1] - need, ql[idx+1])), need, req_id])
+                warmup.append([list(range(ql[idx + 1] - need, ql[idx + 1])), need, req_id])
             if rm.is_gsa() and rm.is_gsa_init:
-                prefetch.append([len(tokens), len(tokens) + self.num_spec_tokens])
+                prefetch.append([list(range(ql[idx], ql[idx + 1])), req_id])
+                pairs.append([len(tokens), len(tokens) + self.num_spec_tokens])
                 reqs.append(req_id)
                 lens.append(rm.get_spase_len())
-                for i in range(ql[idx], ql[idx+1]):
+                for i in range(ql[idx], ql[idx + 1]):
                     tokens.append(i)
-        for name, a,b in (
+        for name, a, b in (
             ("warmup", warmup, meta.get("warmup_topk")),
             ("prefetch", prefetch, meta.get("prefetch_topk")),
             ("pairs", pairs, meta.get("swap_pairs")),
@@ -1678,9 +1679,10 @@ class GSAV2(UcmSparseBase):
         if (
             IS_SCHED_COLLECT
             and meta is not None
+            and not IS_INDEXER_OFFLOAD
             and self._sched_collect_meta_matches(meta)
         ):
-            return  self._apply_sched_collect_meta(meta)
+            return self._apply_sched_collect_meta(meta)
         req_cnt = 0
         prefetch_req_pre = 0
         use_tokens_ptrs = []
@@ -2110,7 +2112,7 @@ class GSAV2(UcmSparseBase):
             new_blocks_len,
             indexer_add_blocks,
             indexer_new_blocks_len,
-            indexer_from_scheduler=sched_indexer_slots is not None
+            indexer_from_scheduler=sched_indexer_slots is not None,
         )
         self.req_ids_bs = req_ids
         self._sched_collect_meta = getattr(scheduler_output, "gsa_collect_meta", None)
@@ -2243,7 +2245,7 @@ class GSAV2(UcmSparseBase):
         new_blocks_len: list,
         indexer_add_blocks: list,
         indexer_new_blocks_len: list,
-        indexer_from_scheduler: bool = False
+        indexer_from_scheduler: bool = False,
     ):
         """共享内存块表双向同步：rank0 写入，其余 rank 读取并应用到请求元数据"""
         if IS_INDEXER_OFFLOAD:
@@ -2864,7 +2866,7 @@ class GSAV2(UcmSparseBase):
     def update_state_after_alloc(self, request: Request, num_blocks: int):
         pass
 
-    def sync_scheduler_state(self, scheduler_output, requests):
+    def sync_scheduler_stats(self, scheduler_output, requests):
         if not IS_OPEN_GSA or not self.is_decode_node:
             return
         num_sched = scheduler_output.num_scheduled_tokens or {}
@@ -2906,29 +2908,29 @@ class GSAV2(UcmSparseBase):
         for rid, st in self.gsa_stats.items():
             seq_len = st.num_computed_tokens + st.num_scheduled_tokens
             want = math.ceil(seq_len / self.block_size)
-            have = len(self._sched_index_slots.get(rid, []))
+            have = len(self._sched_indexer_slots.get(rid, []))
             if want <= have:
                 continue
             need = want - have
             if self.indexer_cpu_shared_pool.get_free_num() < need:
                 continue
             new_slots = self.indexer_cpu_shared_pool.allocate(need)
-            self._sched_index_slots.setdefault(rid, []).extend(new_slots)
+            self._sched_indexer_slots.setdefault(rid, []).extend(new_slots)
             out[rid] = list(new_slots)
         return out
 
     def free_indexer_slots(self, req_id):
-        sched_slots = getattr(self, "_sched_index_slots", None)
+        sched_slots = getattr(self, "_sched_indexer_slots", None)
         if sched_slots is None:
             return
         slots = sched_slots.pop(req_id, None)
         if slots:
             self.indexer_cpu_shared_pool.free(slots)
 
-    def get_gsa_is_prefetch_token(self, scheduler_output):
+    def get_is_prefetch_token(self, scheduler_output):
         if not IS_OPEN_GSA or not self.is_decode_node or not IS_SCHED_PREFETCH_STATUS:
             return None
-        sm = self._ensure_prefetch_status_shm()
+        sm = self._ensure_prefetch_status_sm()
         if sm is None:
             return None
         try:
@@ -2949,7 +2951,7 @@ class GSAV2(UcmSparseBase):
             rm = meta_map.get(rid)
             ids = getattr(rm, "ucm_block_ids", None) if rm is not None else None
             if ids:
-                out[rid] = ids
+                out[rid] = list(ids)
         return out
 
     def build_gsa_collect_meta(self, scheduler_output, requests, is_prefetch_token):
@@ -2966,7 +2968,7 @@ class GSAV2(UcmSparseBase):
         req_cnt = 0
         for idx, rid in enumerate(order):
             req = requests.get(rid) if isinstance(requests, dict) else requests[rid]
-            st = self.gsa_stats[rid]
+            st = self.gsa_stats.get(rid)
             if st is None:
                 continue
             prompt = st.num_prompt_tokens
@@ -2974,14 +2976,14 @@ class GSAV2(UcmSparseBase):
                 continue
             stage_prefill = st.num_computed_tokens < prompt
             if self.is_pd_mix:
-                is_last_chnk = (
+                is_last_chunk = (
                     st.num_computed_tokens + st.num_scheduled_tokens == prompt
                 )
             else:
-                is_last_chnk = st.num_output_tokens == 0
-            if not is_last_chnk and stage_prefill:
+                is_last_chunk = st.num_output_tokens == 0
+            if not is_last_chunk and stage_prefill:
                 continue
-            if is_last_chnk:
+            if is_last_chunk:
                 need = min(st.num_scheduled_tokens, WARMUP_TOPK_LEN)
                 warmup_topk.append([
                     list(range(query_locals[idx + 1] - need, query_locals[idx + 1])),
@@ -2993,7 +2995,7 @@ class GSAV2(UcmSparseBase):
                     list(range(query_locals[idx], query_locals[idx + 1]))
                 )
                 swap_pairs.append(
-                    [len(swap_tokens), len(swap_tokens) + self.num_spec_tokens]
+                    [len(swap_tokens), len(swap_tokens) + self.num_spec_tokens, rid]
                 )
                 use_req_ids.append(rid)
                 seq_lens.append(st.num_output_tokens + GSA_SPARSE_LEN)
