@@ -97,6 +97,12 @@ from ucm.sparse.utils import (
 # GSA v2-specific threshold, kept in the sandbox instead of ucm.sparse.utils
 # (whose legacy default is 8400). Configurable via env var.
 SEG_PREFILL_THRESHOLD = int(os.environ.get("UCM_GSA_SEG_PREFILL_THRESHOLD", "32768"))
+IS_SCHED_COLLECT = os.environ.get("UCM_GSA_SCHED_COLLECT", "1") == "1"
+IS_SCHED_PREFETCH_STATUS = os.environ.get("UCM_GSA_SCHED_PREFETCH_STATUS", "1") == "1"
+IS_ASYNC_PREFETCH_STATUS = os.environ.get("UCM_GSA_ASYNC_PREFETCH_STATUS", "1") == "1"
+IS_LAST_CHUNK_BATCH= os.environ.get("UCM_GSA_LAST_CHUNK_BATCH", "1") == "1"
+IS_SCHED_INDEXER_SLOTS= os.environ.get("UCM_GSA_SCHED_INDEXER_SLOTS", "1") == "1"
+IS_REUSE_BLOCK_HASHES= os.environ.get("UCM_GSA_REUSE_BLOCK_HASHES", "1") == "1"
 
 logger = init_logger(__name__)
 
@@ -131,6 +137,10 @@ class GSASharedCPUPool:
         self.allocated.update(allocated)
         return allocated
 
+    def reserve(self, slots):
+        self.free_slots.difference_update(slots)
+        self.allocated.update(slots)
+
     def free(self, slots):
         self.free_slots.update(slots)
         self.allocated.difference_update(slots)
@@ -160,7 +170,9 @@ class GSAHashRequest:
 
 
 class GSAReqStat:
-    def __init__(self, req_id, vllm_config: VllmConfig, topk_layer_num) -> None:
+    def __init__(
+        self, req_id, vllm_config: VllmConfig, topk_layer_num, sched_only=False
+    ) -> None:
         # baseline info
         self.req_id = req_id
         self.blocks = []
@@ -180,7 +192,11 @@ class GSAReqStat:
             vllm_config.parallel_config
         )
         self.original_prompt_block_len = -1  # 未初始化值为-1
-        self._init_topk_state()
+        self.sched_only = sched_only
+        if sched_only:
+            self.is_gsa_init = False
+        else:
+            self._init_topk_state()
         #### indexer offload
         self.new_block_id = None
         self.add_blocks_len = 0
@@ -196,10 +212,10 @@ class GSAReqStat:
         self.is_pd_mix = kv_transfer_config is None or (
             kv_transfer_config.is_kv_producer and kv_transfer_config.is_kv_consumer
         )
+        if not sched_only:
+            self.request_hasher = RequestHasher(build_kv_hash_meta(vllm_config, 0))
 
-        self.request_hasher = RequestHasher(build_kv_hash_meta(vllm_config, 0))
-
-        if IS_INDEXER_OFFLOAD:
+        if IS_INDEXER_OFFLOAD and not sched_only:
             self._init_indexer_tables()
 
     def _init_topk_state(self):
@@ -302,6 +318,7 @@ class GSAReqStat:
         add_req_state,
         index_in_batch,
         preempt_req_output_tokens,
+        block_hashes=None,
     ) -> None:
         self.blocks = [x for x in add_req_state.block_ids[0]]
         self.index_in_batch = index_in_batch
@@ -318,8 +335,11 @@ class GSAReqStat:
             self.original_prompt_tokens - 1
         ) // self.block_size
 
-        hash_request = GSAHashRequest(add_req_state.prompt_token_ids)
-        self.set_block_hashes(hash_request)
+        if block_hashes is not None:
+            self.block_hashes = block_hashes
+        else:
+            hash_request = GSAHashRequest(add_req_state.prompt_token_ids)
+            self.set_block_hashes(hash_request)
 
         if IS_INDEXER_OFFLOAD:
             self._calc_prompt_sparse_len()
@@ -412,7 +432,9 @@ class GSAMetaData(UcmSparseMetadata):
         input_batch,
         prefetch_engine,
         preempt_req_output_tokens,
+        req_block_hashes=None
     ) -> None:
+        req_block_hashes = req_block_hashes or {}
         for _, req_id in enumerate(scheduler_output.scheduled_cached_reqs.req_ids):
             if req_id in scheduler_output.scheduled_cached_reqs.resumed_req_ids:
                 self.gsa_stats[req_id] = GSAReqStat(
@@ -423,6 +445,7 @@ class GSAMetaData(UcmSparseMetadata):
                     requests[req_id],
                     input_batch.req_id_to_index[req_id],
                     preempt_req_output_tokens,
+                    req_block_hashes.get(req_id),
                 )
             else:
                 # assert req_id in self.gsa_stats
@@ -443,6 +466,7 @@ class GSAMetaData(UcmSparseMetadata):
                 requests[new_req.req_id],
                 input_batch.req_id_to_index[new_req.req_id],
                 preempt_req_output_tokens,
+                req_block_hashes.get(new_req.req_id),
             )
         return self.trans_input_tensor(scheduler_output)
 
@@ -468,6 +492,8 @@ class GSAV2(UcmSparseBase):
         self._init_runtime_state()
         self._init_speculative_config(vllm_config)
         self._init_slots_num_manager(role)
+        if role == UcmSparseRole.SCHEDULER and IS_OPEN_GSA and self.is_decode_node:
+            self._init_scheduler_state()
         if role == UcmSparseRole.WORKER and IS_OPEN_GSA and self.is_decode_node:
             self._init_worker_shared_tables()
             self._init_worker_logger_and_pools(vllm_config)
@@ -497,6 +523,13 @@ class GSAV2(UcmSparseBase):
         self.dp_rank = vllm_config.parallel_config.data_parallel_rank
         self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.is_decode_node = vllm_config.kv_transfer_config.is_kv_consumer
+
+        (
+            self.topk_layer_info,
+            self.topk_layer_map,
+            self.topk_layer_num
+        ) = init_indexer_layer_map(vllm_config)
+
         # 服务级共享内存前缀
         self.shm_prefix = get_shm_prefix(
             getattr(vllm_config.kv_transfer_config, "engine_id", None)
@@ -614,6 +647,8 @@ class GSAV2(UcmSparseBase):
         self._block_hash_injected_reqs = set()
         self.step_cost = 0
         self.ucm_task_id = {}
+        self._sched_collect_meta = None
+        self._async_prefetch_status = False
 
     def _init_speculative_config(self, vllm_config: VllmConfig):
         self.num_spec_tokens = 1
@@ -639,6 +674,31 @@ class GSAV2(UcmSparseBase):
                 self.num_slots,
             )
 
+    def _init_scheduler_state(self):
+        self.indexer_cpu_shared_pool = GSASharedCPUPool(self.indexer_sparse_num_all)
+        self._sched_index_slots: Dict[ReqType, List[int]] = {}
+        self._sched_block_hashes: Dict[ReqType, List[bytes]] = {}
+        self.prefetch_status_sm = None
+        self._prefetch_sm_attach_tried = False
+
+    def _ensure_prefetch_status_shm(self):
+        if self.prefetch_status_sm is not None or self._prefetch_sm_attach_tried:
+            return self.prefetch_status_sm
+        self._prefetch_sm_attach_tried = True
+        try:
+            self.prefetch_status_sm = SharedTensorVersion(
+                self.shm_prefix + "prefetch_glm52_status_dp" + str(self.dp_rank),
+                rank=0,
+                tp_size=self.tp_size,
+                is_create_version=False,
+                timeout=5,
+            )
+        except Exception as e:
+            logger.warning("GSA scheduler attach prefetch_status_sm failed: %s", e)
+            self.prefetch_status_sm = None
+            self._prefetch_sm_attach_tried = False
+        return self.prefetch_status_sm
+
     def _init_worker_shared_tables(self):
         if self.rank == 0:
             if IS_INDEXER_OFFLOAD:
@@ -654,6 +714,10 @@ class GSAV2(UcmSparseBase):
                 self.tp_size,
                 True,
             )
+            if IS_ASYNC_PREFETCH_STATUS:
+                np.frombuffer(
+                    self.prefetch_status_sm.shm.buf, dtype=np.uint64
+                )[: self.tp_size] = 1
         else:
             if IS_INDEXER_OFFLOAD:
                 self.block_table_sm = SharedBlockTable(
@@ -671,9 +735,6 @@ class GSAV2(UcmSparseBase):
         self.ucm_prefetch_engine = gsa_prefetch.UCMKVPrefetch()
 
     def _init_worker_logger_and_pools(self, vllm_config: VllmConfig):
-        self.topk_layer_info, self.topk_layer_map, self.topk_layer_num = (
-            init_indexer_layer_map(vllm_config)
-        )
         self.local_rank = get_world_group().local_rank
         numa_node, cpu_to_bind = self.bind_cpus()
 
@@ -711,6 +772,19 @@ class GSAV2(UcmSparseBase):
             f"[GSA] hbm evict mode={hbm_evict_mode}"
             f"({'decay/budget4096' if hbm_evict_mode == 1 else 'lru/uniform'})"
         )
+        if IS_ASYNC_PREFETCH_STATUS and getattr(self, "prefetch_status_sm", None):
+            try:
+                ptr = torch.frombuffer(
+                    self.prefetch_status_sm.shm.buf, dtype=torch.uint8
+                ).data_ptr()
+                self.prefetch_engine.prefetch_engine_c.set_prefetch_status_shm(
+                    ptr, self.rank, self.tp_size
+                )
+                self._async_prefetch_status = True
+            except Exception as e:
+                logger.warning(
+                    "GSA async prefetch status bind failed, fallback to step sync: %s", e
+                )
         bind_thread_memory_policy(numa_node)
 
     def _init_worker_indexer_state(self, vllm_config: VllmConfig):
@@ -1259,7 +1333,10 @@ class GSAV2(UcmSparseBase):
         slots = req_meta.indexer_slab_host_slot
         index_in_batch = req_meta.index_in_batch
         self.dsa_block_table.np[:, index_in_batch, : len(slots)] = slots
-        dsa_seq_len[index_in_batch] = req_meta.get_seq_len()
+        if req_meta.is_gsa() and not self.is_prefetch_token:
+            dsa_seq_len[index_in_batch] = 128
+        else:
+            dsa_seq_len[index_in_batch] = req_meta.get_seq_len()
         if IS_INDEXER_OFFLOAD and req_meta.is_indexer_init:
             dsa_seq_len[index_in_batch] = req_meta.get_indexer_sparse_len()
             if req_meta.add_blocks_len:
@@ -1426,7 +1503,7 @@ class GSAV2(UcmSparseBase):
         self.dsa_seq_len.copy_to_npu(-1)
         return len(all_slot_mapping)
 
-    def get_dsa_input(self):
+    def get_dsa_input(self, attn_metadata):
         if IS_PERFORMANCE_LOG:
             time_seq_len = 0
             time_slot_mapping = 0
@@ -1469,24 +1546,27 @@ class GSAV2(UcmSparseBase):
             self.log.info(
                 f"[GSA Time] get_dsa_input for rank {self.rank} time_copy_to_npu {time_copy_to_npu}"
             )
+        for attn in attn_metadata.values():
+            attn.gsa_slot_len = result
 
-        return result
-
-    def _update_prefetch_status_all(self):
+    def _update_prefetch_status_all(self, sched_is_prefetch=None):
         if len(self.need_prefetch_index) > 0:
             # 条件变量等待（µs 级唤醒）替代 sleep 轮询；外层 while 为超时兜底。
             while self.prefetch_engine.prefetch_engine_c.get_prefetch_status():
                 self.prefetch_engine.prefetch_engine_c.wait_prefetch_idle(1000)
             self.is_prefetch_token = True
         elif len(self.gsa_index) > 0:
-            is_done = not self.prefetch_engine.prefetch_engine_c.get_prefetch_status()
-            self.prefetch_status_sm.update_prefetch_status(
-                is_done, self.prefetch_engine.step_time
-            )
-            self.prefetch_status_sm.update_version(self.prefetch_engine.step_time)
-            self.is_prefetch_token = self.prefetch_status_sm.is_version_same(
-                self.prefetch_engine.step_time
-            )
+            if self._async_prefetch_status and sched_is_prefetch is not None:
+                self.is_prefetch_token = bool(sched_is_prefetch)
+            else:
+                is_done = not self.prefetch_engine.prefetch_engine_c.get_prefetch_status()
+                self.prefetch_status_sm.update_prefetch_status(
+                    is_done, self.prefetch_engine.step_time
+                )
+                self.prefetch_status_sm.update_version(self.prefetch_engine.step_time)
+                self.is_prefetch_token = self.prefetch_status_sm.is_version_same(
+                    self.prefetch_engine.step_time
+                )
 
     def _reset_gsa_buffers_all(self):
         self.prefetch_topk = []
@@ -1523,7 +1603,84 @@ class GSAV2(UcmSparseBase):
                     self.is_prefetch_indexer = True
                     break
 
+    def _sched_collect_meta_matches(self, meta) -> bool:
+        if list(meta.get("order", [])) != list(self.req_ids_bs):
+            return False
+        expect = []
+        for req_id in self.req_ids_bs:
+            req_meta = self.gsa_metadata.gsa_stats[req_id]
+            if req_meta.is_gsa() and req_meta.is_gsa_init:
+                expect.append(req_id)
+        return expect == list(meta.get("use_req_ids", []))
+
+    def _apply_sched_collect_meta(self, meta) -> tuple[int, float, float]:
+        self.warmup_topk = [list(w) for w in meta["warmup_topk"]]
+        self.prefetch_topk = (
+            [list(p) for p in meta["prefetch_topk"]]
+            if self.is_prefetch_token
+            else []
+        )
+        self.swap_index = list(meta["swap_tokens"])
+        swap_pairs = [list(p) for p in meta["swap_pairs"]]
+        seq_lens = list(meta["seq_lens"])
+        use_req_ids = list(meta["use_req_ids"])
+        req_cnt = meta["req_cnt"]
+        use_tokens_ptr = []
+        for cnt_idx, req_id in enumerate(use_req_ids):
+            req_meta = self.gsa_metadata.gsa_stats[req_id]
+            index_in_batch = req_meta.index_in_batch
+            if self.is_prefetch_token:
+                tmp = req_meta.use_tokens
+                req_meta.use_tokens = req_meta.prefetch_use_token
+                req_meta.prefetch_use_token = tmp
+                self.prefetch_engine.prefetch_engine_c.set_topk_indices(
+                    req_id, req_meta.prefetch_use_token.cpu
+                )
+            use_tokens_ptr.append(req_meta.use_tokens.ptr)
+            self.select_block_index.np[cnt_idx] = index_in_batch
+            self.actual_sparse_lengths.np[:, index_in_batch] = self.sfa_layer_win
+        self._pre_swap_tokens_all(use_tokens_ptr, seq_lens, swap_pairs, use_req_ids)
+        return req_cnt, 0.0, 0.0
+
+    def _debug_compare_collect(self, meta):
+        ql = self.model_input["query_locals"]
+        warmup, prefetch, pairs, tokens, reqs, lens = [], [], [], [], [], []
+        for idx, req_id in enumerate(self.req_ids_bs):
+            rm = self.gsa_metadata.gsa_stats[req_id]
+            if rm.num_prompt_tokens <= SEG_PREFILL_THRESHOLD or (
+                not rm.is_last_chunk() and rm.stage() == SequenceStage.PREFILL
+            ):
+                continue
+            if rm.is_last_chunk():
+                need = min(rm.num_scheduled_tokens, WARMUP_TOPK_LEN)
+                warmup.append([list(range(ql[idx+1] - need, ql[idx+1])), need, req_id])
+            if rm.is_gsa() and rm.is_gsa_init:
+                prefetch.append([len(tokens), len(tokens) + self.num_spec_tokens])
+                reqs.append(req_id)
+                lens.append(rm.get_spase_len())
+                for i in range(ql[idx], ql[idx+1]):
+                    tokens.append(i)
+        for name, a,b in (
+            ("warmup", warmup, meta.get("warmup_topk")),
+            ("prefetch", prefetch, meta.get("prefetch_topk")),
+            ("pairs", pairs, meta.get("swap_pairs")),
+            ("tokens", tokens, meta.get("swap_tokens")),
+            ("reqs", reqs, meta.get("use_req_ids")),
+            ("lens", lens, meta.get("seq_lens")),
+        ):
+            if a != b:
+                self.log.info(f"[GSA COLLECT DEBUG] {name}: worker={a} sched={b}")
+
     def _collect_and_swap_tokens_all(self) -> tuple[int, float, float]:
+        meta = self._sched_collect_meta
+        if os.getenv("UCM_GSA_COLLECT_DEBUG", "0") == "1" and meta is not None:
+            self._debug_compare_collect(meta)
+        if (
+            IS_SCHED_COLLECT
+            and meta is not None
+            and self._sched_collect_meta_matches(meta)
+        ):
+            return  self._apply_sched_collect_meta(meta)
         req_cnt = 0
         prefetch_req_pre = 0
         use_tokens_ptrs = []
@@ -1713,7 +1870,6 @@ class GSAV2(UcmSparseBase):
     def _update_attn_gsa_lens(
         self,
         attn_metadata,
-        gsa_slot_len,
         gsa_prefetch_len,
         gsa_warmup_len,
         indexer_len,
@@ -1724,7 +1880,6 @@ class GSAV2(UcmSparseBase):
             attn.gsa_prefetch_len = gsa_prefetch_len
             attn.gsa_swap_len = gsa_swap_len
             attn.gsa_warmup_len = gsa_warmup_len
-            attn.gsa_slot_len = gsa_slot_len
             if IS_INDEXER_OFFLOAD:
                 attn.indexer_last_query_len = indexer_len
             attn.select_block_index = self.select_block_index.npu[:req_cnt]
@@ -1739,10 +1894,10 @@ class GSAV2(UcmSparseBase):
                 ]
         self.log.info(
             f"[GSA] gsa_prefetch_len {gsa_prefetch_len} gsa_swap_len {gsa_swap_len}"
-            f"gsa_warmup_len {gsa_warmup_len} attn.gsa_slot_len {gsa_slot_len}"
+            f"gsa_warmup_len {gsa_warmup_len}"
         )
 
-    def get_model_input_all(self, attn_metadata, gsa_slot_len):
+    def get_model_input_all(self, attn_metadata, sched_is_prefetch=None):
         if IS_PERFORMANCE_LOG:
             time_get_status = 0
             time_update_tokens = 0
@@ -1750,7 +1905,7 @@ class GSAV2(UcmSparseBase):
             time_copy_to_npu = 0
             prefetch_req_pre = 0
             start = time.perf_counter()
-        self._update_prefetch_status_all()
+        self._update_prefetch_status_all(sched_is_prefetch)
         if IS_PERFORMANCE_LOG:
             time_get_status = (time.perf_counter() - start) * 1_000_000
             start = time.perf_counter()
@@ -1768,7 +1923,6 @@ class GSAV2(UcmSparseBase):
         )
         self._update_attn_gsa_lens(
             attn_metadata,
-            gsa_slot_len,
             gsa_prefetch_len,
             gsa_warmup_len,
             indexer_len,
@@ -1850,16 +2004,38 @@ class GSAV2(UcmSparseBase):
             )
 
     # @time_us
-    def last_chunk_init(self, req_meta, layer_id, req_id):
-        self.prefetch_engine.prefetch_engine_c.set_tokens_map(
-            layer_id,
-            req_id,
-            req_meta.topk_buf_tmp[self.topk_layer_map[layer_id]],
-            req_meta.blocks[:-1],
-            req_meta.num_prompt_tokens,
-            req_meta.slab_host_slot,
-            self.topk_layer_info[layer_id] == layer_id,
-        )
+    def last_chunk_init(self, req_meta, layer_id, req_id, flush=True):
+        engine = self.prefetch_engine.prefetch_engine_c
+        if flush:
+            engine.set_tokens_map(
+                layer_id,
+                req_id,
+                req_meta.topk_buf_tmp[self.topk_layer_map[layer_id]],
+                req_meta.blocks[:-1],
+                req_meta.num_prompt_tokens,
+                req_meta.slab_host_slot,
+                self.topk_layer_info[layer_id] == layer_id,
+            )
+        else:
+            engine.prepare_tokens_map(
+                layer_id,
+                req_id,
+                req_meta.topk_buf_tmp[self.topk_layer_map[layer_id]],
+                req_meta.blocks[:-1],
+                req_meta.num_prompt_tokens,
+                req_meta.slab_host_slot,
+                self.topk_layer_info[layer_id] == layer_id,
+            )
+
+    def last_chunk_init_batch(self, req_meta, req_id):
+        if not IS_LAST_CHUNK_BATCH:
+            for layer_id in range(self.layer_num):
+                self.last_chunk_init(req_meta, layer_id, req_id, flush=True)
+            return
+        engine = self.prefetch_engine.prefetch_engine_c
+        for layer_id in range(self.layer_num):
+            self.last_chunk_init(req_meta, layer_id, req_id, flush=False)
+        engine.flush_tokens_map(req_id)
 
     # @time_us
     def build_gsa_metadata(
@@ -1886,6 +2062,7 @@ class GSAV2(UcmSparseBase):
             input_batch,
             self.prefetch_engine,
             self.preempt_req_output_tokens,
+            getattr(scheduler_output, "req_block_hashes", None),
         )
         self.gsa_stats = gsa_meta.gsa_stats
         return gsa_meta
@@ -1910,6 +2087,7 @@ class GSAV2(UcmSparseBase):
         if IS_PERFORMANCE_LOG:
             start_total = time.perf_counter()
         self.prefetch_engine.step_time += 1
+        sched_indexer_slots = getattr(scheduler_output, "req_indexer_slots", None)
         batch_size = len(scheduler_output.num_scheduled_tokens.items())
         req_ids = [0] * batch_size
         add_blocks = [None] * batch_size
@@ -1924,6 +2102,7 @@ class GSAV2(UcmSparseBase):
                 new_blocks_len,
                 indexer_add_blocks,
                 indexer_new_blocks_len,
+                sched_indexer_slots,
             )
         self._sync_block_tables(
             req_ids,
@@ -1931,14 +2110,16 @@ class GSAV2(UcmSparseBase):
             new_blocks_len,
             indexer_add_blocks,
             indexer_new_blocks_len,
+            indexer_from_scheduler=sched_indexer_slots is not None
         )
         self.req_ids_bs = req_ids
+        self._sched_collect_meta = getattr(scheduler_output, "gsa_collect_meta", None)
         self.gsa_stats = self.gsa_metadata.gsa_stats
         attn = next(iter(attn_metadata.values()))
         self.num_padding_reqs = getattr(attn, "num_input_tokens", getattr(attn, "num_actual_tokens", 0))
         self._resolve_batch_dims(attn, req_ids)
-        gsa_slot_len = self.get_dsa_input()
-        self.get_model_input_all(attn_metadata, gsa_slot_len)
+        self.get_model_input_all(attn_metadata, getattr(scheduler_output, "gsa_is_prefetch_token", None))
+        self.get_dsa_input(attn_metadata)
         if IS_PERFORMANCE_LOG:
             time_total = (time.perf_counter() - start_total) * 1_000_000
             self.log.info(f"[GSA Time] execute_begin time_total {time_total}")
@@ -1968,6 +2149,7 @@ class GSAV2(UcmSparseBase):
         new_blocks_len: list,
         indexer_add_blocks: list,
         indexer_new_blocks_len: list,
+        sched_indexer_slots=None,
     ):
         """处理单个调度请求：GSA 初始化、索引登记、块长计算与共享内存分配"""
         req_meta = self.gsa_metadata.gsa_stats[req_id]
@@ -1994,6 +2176,7 @@ class GSAV2(UcmSparseBase):
                 new_blocks_len,
                 indexer_add_blocks,
                 indexer_new_blocks_len,
+                sched_indexer_slots,
             )
         req_meta.add_blocks_len = block_len
 
@@ -2002,8 +2185,7 @@ class GSAV2(UcmSparseBase):
         self.prefetch_engine.prefetch_engine_c.set_topk_indices(
             req_id, req_meta.prefetch_use_token.cpu
         )
-        for layer_id in range(self.layer_num):
-            self.last_chunk_init(req_meta, layer_id, req_id)
+        self.last_chunk_init_batch(req_meta, req_id)
         req_meta.use_tokens.np[:] = req_meta.prefetch_use_token.cpu
         req_meta.last_step = self.prefetch_engine.step_time - 1
         req_meta.prefetch_topk_step = self.prefetch_engine.step_time - 1
@@ -2028,6 +2210,7 @@ class GSAV2(UcmSparseBase):
         new_blocks_len: list,
         indexer_add_blocks: list,
         indexer_new_blocks_len: list,
+        sched_indexer_slots=None,
     ):
         """从共享内存池分配 block_len 个新块（KV slab 与 indexer 各一套）。"""
         if IS_INDEXER_OFFLOAD and req_meta.num_prompt_tokens > SEG_PREFILL_THRESHOLD:
@@ -2037,7 +2220,17 @@ class GSAV2(UcmSparseBase):
                 add_blocks[req_in_batch] = [x for x in req_meta.new_block_id]
             new_blocks_len[req_in_batch] = block_len
             req_meta.new_block_id = [1]
-        if self.rank == 0:
+        sched_slots = (
+            sched_indexer_slots.get(req_meta.req_id)
+            if sched_indexer_slots is not None
+            else None
+        )
+        if sched_slots is not None:
+            req_meta.indexer_slab_host_slot += list(sched_slots)
+            indexer_add_blocks[req_in_batch] = list(sched_slots)
+            if self.rank == 0:
+                self.indexer_cpu_shared_pool.reserve(sched_slots)
+        elif self.rank == 0:
             new_indexer_id = self.indexer_cpu_shared_pool.allocate(block_len)
             req_meta.indexer_slab_host_slot += new_indexer_id
             indexer_add_blocks[req_in_batch] = [x for x in new_indexer_id]
@@ -2050,6 +2243,7 @@ class GSAV2(UcmSparseBase):
         new_blocks_len: list,
         indexer_add_blocks: list,
         indexer_new_blocks_len: list,
+        indexer_from_scheduler: bool = False
     ):
         """共享内存块表双向同步：rank0 写入，其余 rank 读取并应用到请求元数据"""
         if IS_INDEXER_OFFLOAD:
@@ -2061,6 +2255,10 @@ class GSAV2(UcmSparseBase):
                     self._apply_add_blocks(
                         req_ids, add_blocks, new_blocks_len, is_indexer=False
                     )
+
+        if indexer_from_scheduler:
+            return
+
         if self.rank == 0:
             self.indexer_block_table_sm.write_add_block(indexer_add_blocks)
         else:
@@ -2639,7 +2837,8 @@ class GSAV2(UcmSparseBase):
             return
         if request_id in self.preempt_req_output_tokens:
             del self.preempt_req_output_tokens[request_id]
-        pass
+        self.free_indexer_slots(request_id)
+        self.gsa_stats.pop(request_id, None)
 
     def request_finished_in_worker(self, request_id: ReqType):
         if not IS_OPEN_GSA or not self.is_decode_node:
@@ -2664,6 +2863,158 @@ class GSAV2(UcmSparseBase):
 
     def update_state_after_alloc(self, request: Request, num_blocks: int):
         pass
+
+    def sync_scheduler_state(self, scheduler_output, requests):
+        if not IS_OPEN_GSA or not self.is_decode_node:
+            return
+        num_sched = scheduler_output.num_scheduled_tokens or {}
+        for rid in scheduler_output.preempted_req_ids:
+            self.free_indexer_slots(rid)
+            self.gsa_stats.pop(rid, None)
+        for rid in scheduler_output.finished_req_ids:
+            self.free_indexer_slots(rid)
+            self.gsa_stats.pop(rid, None)
+        for rid in scheduler_output.scheduled_cached_reqs.resumed_req_ids:
+            self.free_indexer_slots(rid)
+            self.gsa_stats.pop(rid, None)
+        for idx, rid in enumerate(num_sched.keys()):
+            req = requests.get(rid) if isinstance(requests, dict) else requests[rid]
+            st = self.gsa_stats.get(rid)
+            if st is None:
+                st = GSAReqStat(
+                    rid, self._vllm_config, self.topk_layer_num, sched_only=True
+                )
+                self.gsa_stats[rid] = st
+            st.num_prompt_tokens = len(req.prompt_token_ids)
+            st.original_prompt_tokens = st.num_prompt_tokens
+            st.num_computed_tokens = req.num_computed_tokens
+            st.num_scheduled_tokens = num_sched[rid]
+            st.num_output_tokens = len(req.output_token_ids)
+            st.index_in_batch = idx
+            st.original_prompt_block_len = (st.num_prompt_tokens - 1) // self.block_size
+            if (
+                st.num_prompt_tokens > SEG_PREFILL_THRESHOLD
+                and st.num_computed_tokens >= st.num_prompt_tokens
+                and st.num_output_tokens >= 1
+            ):
+                st.is_gsa_init = True
+
+    def allocate_indexer_slots(self, scheduler_output, requests):
+        if not IS_OPEN_GSA or not self.is_decode_node or not IS_SCHED_INDEXER_SLOTS:
+            return None
+        out = {}
+        for rid, st in self.gsa_stats.items():
+            seq_len = st.num_computed_tokens + st.num_scheduled_tokens
+            want = math.ceil(seq_len / self.block_size)
+            have = len(self._sched_index_slots.get(rid, []))
+            if want <= have:
+                continue
+            need = want - have
+            if self.indexer_cpu_shared_pool.get_free_num() < need:
+                continue
+            new_slots = self.indexer_cpu_shared_pool.allocate(need)
+            self._sched_index_slots.setdefault(rid, []).extend(new_slots)
+            out[rid] = list(new_slots)
+        return out
+
+    def free_indexer_slots(self, req_id):
+        sched_slots = getattr(self, "_sched_index_slots", None)
+        if sched_slots is None:
+            return
+        slots = sched_slots.pop(req_id, None)
+        if slots:
+            self.indexer_cpu_shared_pool.free(slots)
+
+    def get_gsa_is_prefetch_token(self, scheduler_output):
+        if not IS_OPEN_GSA or not self.is_decode_node or not IS_SCHED_PREFETCH_STATUS:
+            return None
+        sm = self._ensure_prefetch_status_shm()
+        if sm is None:
+            return None
+        try:
+            return bool(sm.all_ranks_done())
+        except Exception:
+            return None
+
+    def collect_block_hashes(self, scheduler_output, requests, connector):
+        if not IS_OPEN_GSA or not self.is_decode_node or not IS_REUSE_BLOCK_HASHES:
+            return {}
+        if connector is None:
+            return {}
+        meta_map = getattr(connector, "requests_meta", None) or {}
+        new_ids = [r.req_id for r in scheduler_output.scheduled_new_reqs]
+        resumed_ids = list(scheduler_output.scheduled_cached_reqs.resumed_req_ids)
+        out = {}
+        for rid in new_ids + resumed_ids:
+            rm = meta_map.get(rid)
+            ids = getattr(rm, "ucm_block_ids", None) if rm is not None else None
+            if ids:
+                out[rid] = ids
+        return out
+
+    def build_gsa_collect_meta(self, scheduler_output, requests, is_prefetch_token):
+        if not IS_OPEN_GSA or not self.is_decode_node or not IS_SCHED_COLLECT:
+            return None
+        num_sched = scheduler_output.num_scheduled_tokens or {}
+        order = list(num_sched.keys())
+        query_locals = [0]
+        for rid in order:
+            query_locals.append(query_locals[-1] + num_sched[rid])
+        swap_pairs, swap_tokens, prefetch_topk, warmup_topk, use_req_ids, seq_lens = (
+            [], [], [], [], [], []
+        )
+        req_cnt = 0
+        for idx, rid in enumerate(order):
+            req = requests.get(rid) if isinstance(requests, dict) else requests[rid]
+            st = self.gsa_stats[rid]
+            if st is None:
+                continue
+            prompt = st.num_prompt_tokens
+            if prompt <= SEG_PREFILL_THRESHOLD:
+                continue
+            stage_prefill = st.num_computed_tokens < prompt
+            if self.is_pd_mix:
+                is_last_chnk = (
+                    st.num_computed_tokens + st.num_scheduled_tokens == prompt
+                )
+            else:
+                is_last_chnk = st.num_output_tokens == 0
+            if not is_last_chnk and stage_prefill:
+                continue
+            if is_last_chnk:
+                need = min(st.num_scheduled_tokens, WARMUP_TOPK_LEN)
+                warmup_topk.append([
+                    list(range(query_locals[idx + 1] - need, query_locals[idx + 1])),
+                    need,
+                    rid,
+                ])
+            if st.is_gsa_init and not stage_prefill:
+                prefetch_topk.append(
+                    list(range(query_locals[idx], query_locals[idx + 1]))
+                )
+                swap_pairs.append(
+                    [len(swap_tokens), len(swap_tokens) + self.num_spec_tokens]
+                )
+                use_req_ids.append(rid)
+                seq_lens.append(st.num_output_tokens + GSA_SPARSE_LEN)
+                req_cnt += 1
+                for i in range(query_locals[idx], query_locals[idx + 1]):
+                    swap_tokens.append(i)
+        prefetch_len = sum(len(p[0]) for p in prefetch_topk)
+        warmup_len = sum(w[1] for w in warmup_topk)
+        return {
+            "order": order,
+            "query_locals": query_locals,
+            "swap_pairs": swap_pairs,
+            "swap_tokens": swap_tokens,
+            "prefetch_topk": prefetch_topk,
+            "warmup_topk": warmup_topk,
+            "use_req_ids": use_req_ids,
+            "seq_lens": seq_lens,
+            "req_cnt": req_cnt,
+            "gsa_prefetch_len": prefetch_len,
+            "gsa_warmup_len": warmup_len,
+        }
 
     def update_scheduler_free_slot(self, num):
         if num == 0:

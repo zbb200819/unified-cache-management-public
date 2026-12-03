@@ -281,6 +281,7 @@ void MultiBSThreadFun(const TaskInfo& taskInfo, ThreadInfo& threadInfo)
 {
     GSAPrefetchEngineC* engine = static_cast<GSAPrefetchEngineC*>(threadInfo.args_);
     int ret = engine->CallPrefetchProcess(taskInfo, threadInfo);
+    engine->MarkPrefetchStatus(1);
     if (ret != 0) {
         engine->mLogger.log(LogLevel::ERROR,
                             "|KVCache Prefetch| [ERROR] MultiBSThreadFun task %d failed, ret=%d\n",
@@ -728,6 +729,15 @@ void GSAPrefetchEngineC::SetTokensMap(int layerID, const std::string& reqID,
                                       const std::vector<int>& remainBlockTable, int maxIdx,
                                       const std::vector<int>& slots, bool isNeedInit)
 {
+    PrepareTokensMap(layerID, reqID, qTopkTensor, remainBlockTable, maxIdx, slots, isNeedInit);
+    FlushTokensMap(reqID);
+}
+
+void GSAPrefetchEngineC::PrepareTokensMap(int layerID, const std::string& reqID,
+                                          torch::Tensor& qTopkTensor,
+                                          const std::vector<int>& remainBlockTable, int maxIdx,
+                                          const std::vector<int>& slots, bool isNeedInit)
+{
     std::lock_guard<std::mutex> lock(mMutexUseToken);
     mLogger.log(LogLevel::DEBUG,
                 "Decode step: %u, |KVCache Prefetch|"
@@ -761,7 +771,7 @@ void GSAPrefetchEngineC::SetTokensMap(int layerID, const std::string& reqID,
     const auto managerEnd = std::chrono::high_resolution_clock::now();
     const auto managerDuration =
         std::chrono::duration_cast<std::chrono::microseconds>(managerEnd - start);
-    RunLastChunkMoveGuarded(layerID, reqID, curTopkIndex);
+    StageLastChunkMove(layerID, reqID, curTopkIndex);
     const auto totalEnd = std::chrono::high_resolution_clock::now();
     const auto totalDuration =
         std::chrono::duration_cast<std::chrono::microseconds>(totalEnd - start);
@@ -771,6 +781,28 @@ void GSAPrefetchEngineC::SetTokensMap(int layerID, const std::string& reqID,
                 mDecodeStep, layerID, reqID.c_str(),
                 static_cast<long long>(managerDuration.count()),
                 static_cast<long long>(totalDuration.count()));
+}
+
+void GSAPrefetchEngineC::FlushTokensMap(const std::string& reqID)
+{
+    std::lock_guard<std::mutex> lock(mMutexUseToken);
+    auto it = mPendingLastChunk.find(reqID);
+    if (it == mPendingLastChunk.end() || it->second.empty()) {
+        return;
+    }
+
+    if (Synchronize(mContext, mStream, 1, mLogger) != 0) {
+        mPendingLastChunk.erase(it);
+        return;
+    }
+
+    for (auto& kv : it->second) {
+        PendingLastChunkMove& pending = kv.second;
+        CopyLastChunkTokens(kv.first, reqID, pending.moveMap, pending.sourceBlocks);
+        CopybackLastChunkBlocks(kv.first, pending.blockTable, pending.moveMap);
+    }
+    Synchronize(mContext, mStream, 1, mLogger);
+    mPendingLastChunk.erase(it);
 }
 
 void GSAPrefetchEngineC::ResetReqTokenState(const std::string& reqID,
@@ -823,6 +855,62 @@ void GSAPrefetchEngineC::RunLastChunkMoveGuarded(int layerID, const std::string&
         moveMap = managersIt->second[static_cast<size_t>(curTopkIndex)]->mSlotToGlobal;
     }
     LastChunkMove(layerID, reqID, moveMap);
+}
+
+bool GSAPrefetchEngineC::StageLastChunkMove(int layerID, const std::string& reqID,
+                                            int curTopkIndex)
+{
+    std::vector<int> moveMap;
+    {
+        UReqLockGuard lock(mUpdateReqMutex,
+                           UReqLockStatsAt(UReqLockSite::RunLastChunkMoveGuarded));
+        auto managersIt = mHBMMangers.find(reqID);
+        if (managersIt == mHBMMangers.end() || curTopkIndex < 0 ||
+            static_cast<size_t>(curTopkIndex) >= managersIt->second.size() ||
+            !managersIt->second[static_cast<size_t>(curTopkIndex)]) {
+            mLogger.log(LogLevel::ERROR,
+                        "Decode step: %u, |KVCache Prefetch| SetTokensMap manager not ready, "
+                        "skip last chunk move: reqID=%s layerID=%d topkIndex=%d tableSize=%zu\n",
+                        mDecodeStep, reqID.c_str(), layerID, curTopkIndex,
+                        managersIt == mHBMMangers.end() ? 0 : managersIt->second.size());
+            return false;
+        }
+        moveMap = managersIt->second[static_cast<size_t>(curTopkIndex)]->mSlotToGlobal;
+    }
+    if (moveMap.empty() || mBlockSize <= 0 ||
+        moveMap.size() % static_cast<size_t>(mBlockSize) != 0) {
+        return false;
+    }
+    if (!mStoreV1_) {
+        mLogger.log(LogLevel::ERROR, "|LastChunkMove| mStoreV1_ is nullptr");
+        return false;
+    }
+    std::vector<int> blockTableCopy;
+    size_t hashCount = 0;
+    {
+        UReqLockGuard lock(mUpdateReqMutex,
+                       UReqLockStatsAt(UReqLockSite::RunLastChunkMoveGuarded));
+        auto hashIt = mAllBlocksHash.find(reqID);
+        auto blockTableIt = mReqUseBlockTable.find(reqID);
+        if (hashIt == mAllBlocksHash.end() || blockTableIt == mReqUseBlockTable.end()) {
+            mLogger.log(LogLevel::ERROR, "|LastChunkMove| Cannot find hash/blockTable");
+            return false;
+        }
+        hashCount = hashIt->second.size();
+        blockTableCopy = blockTableIt->second;
+    }
+    std::vector<LastChunkSourceBlock> sourceBlocks(hashCount + 1);
+    UCMTokenLoadPlan plan;
+    if (!PrepareLastChunkSources(layerID, reqID, moveMap, blockTableCopy, sourceBlocks, plan)) {
+        return false;
+    }
+    if (!LoadLastChunkSources(layerID, reqID, plan)) { return false; }
+    PendingLastChunkMove pending;
+    pending.moveMap = std::move(moveMap);
+    pending.blockTable = std::move(blockTableCopy);
+    pending.sourceBlocks = std::move(sourceBlocks);
+    mPendingLastChunk[reqID][layerID] = std::move(pending);
+    return true;
 }
 
 void GSAPrefetchEngineC::ProcessTokensMapTopk(int layerID, const std::string& reqID,

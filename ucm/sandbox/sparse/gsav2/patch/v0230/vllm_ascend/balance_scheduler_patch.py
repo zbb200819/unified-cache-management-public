@@ -93,7 +93,25 @@ def _make_gsa_aware_schedule(orig_schedule):
 
         if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
             get_ucm_sparse().update_scheduler_free_slot(0)
-        return orig_schedule(self, throttle_prefills)
+        out = orig_schedule(self, throttle_prefills)
+        if has_ucm_sparse() and not getattr(out, "_gsa_sched_done", False):
+            ucm = get_ucm_sparse()
+            if getattr(ucm, "is_decode_node", False):
+                for _rid in self.finished_req_ids:
+                    ucm.free_indexer_slots(_rid)
+                ucm.sync_scheduler_state(out, self.requests)
+                out.req_indexer_slots = ucm.allocate_indexer_slots(
+                    out, self.requests
+                )
+                out.gsa_is_prefetch_token = ucm.get_gsa_is_prefetch_token(out)
+                out.req_block_hashes = ucm.collect_block_hashes(
+                    out, self.requests, self.connector
+                )
+                out.gsa_collect_meta = ucm.build_gsa_collect_meta(
+                    out, self.requests, out.gsa_is_prefetch_token
+                )
+            out._gsa_sched_done = True
+        return out
 
     schedule.__annotations__ = orig_schedule.__annotations__
     schedule.__kwdefaults__ = getattr(orig_schedule, "__kwdefaults__", None)

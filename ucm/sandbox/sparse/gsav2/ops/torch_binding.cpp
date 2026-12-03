@@ -194,6 +194,61 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attenti
     return std::make_tuple(attentionOut, softmaxMax, softmaxSum);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> npu_kv_quant_sparse_flash_attention_v2(
+    const at::Tensor& query, const at::Tensor& key, const at::Tensor& value,
+    const at::Tensor& sparseIndices,
+    double scaleValue, int64_t keyQuantMode, int64_t valueQuantMode,
+    const c10::optional<at::Tensor>& keyDequantScale,
+    const c10::optional<at::Tensor>& valueDequantScale,
+    const c10::optional<at::Tensor>& blockTable,
+    const c10::optional<at::Tensor>& actualSeqLengthsQuery,
+    const c10::optional<at::Tensor>& actualSeqLengthsKV,
+    const c10::optional<at::Tensor>& sinks,
+    c10::optional<int64_t> sparseBlockSize,
+    c10::string_view layoutQuery,
+    c10::string_view layoutKV,
+    c10::optional<int64_t> sparseMode,
+    c10::optional<int64_t> preTokens,
+    c10::optional<int64_t> nextTokens,
+    c10::optional<int64_t> attentionMode,
+    c10::optional<int64_t> quantScaleRepoMode,
+    c10::optional<int64_t> tileSize,
+    c10::optional<int64_t> ropeHeadDim,
+    c10::optional<bool> returnSoftmaxLse)
+{
+    auto queryShape = query.sizes();
+    int64_t ropeDim = ropeHeadDim.value_or(64);
+    std::vector<int64_t> outShape(queryShape.begin(), queryShape.end());
+    outShape.back() = queryShape.back() - ropeDim;
+    at::Tensor attentionOut = at::empty(outShape, query.options());
+
+    at::Tensor softmaxMax = at::empty({0}, query.options().dtype(at::kFloat));
+    at::Tensor softmaxSum = at::empty({0}, query.options().dtype(at::kFloat));
+
+    auto&& sparseBlockSize_ = sparseBlockSize.value_or(1);
+    auto&& sparseMode_ = sparseMode.value_or(3);
+    auto&& preTokens_ = preTokens.value_or(INT64_MAX);
+    auto&& nextTokens_ = nextTokens.value_or(INT64_MAX);
+    auto&& attentionMode_ = attentionMode.value_or(0);
+    auto&& quantScaleRepoMode_ = quantScaleRepoMode.value_or(1);
+    auto&& tileSize_ = tileSize.value_or(128);
+    auto&& returnSoftmaxLse_ = returnSoftmaxLse.value_or(false);
+
+    // ConvertTypes
+    std::string layoutQueryStr(layoutQuery);
+    std::string layoutKVStr(layoutKV);
+
+    EXEC_NPU_CMD(aclnnKvQuantSparseFlashAttentionV2, query, key, value, sparseIndices,
+                 keyDequantScale, valueDequantScale, blockTable,
+                 actualSeqLengthsQuery, actualSeqLengthsKV, sinks,
+                 scaleValue, keyQuantMode, valueQuantMode, sparseBlockSize_,
+                 layoutQueryStr, layoutKVStr, sparseMode_,
+                 preTokens_, nextTokens_, attentionMode_, quantScaleRepoMode_,
+                 tileSize_, ropeDim, returnSoftmaxLse_,
+                 attentionOut, softmaxMax, softmaxSum);
+    return std::make_tuple(attentionOut, softmaxMax, softmaxSum);
+}
+
 }  // namespace gsa
 
 // ===========================================================================
@@ -235,6 +290,21 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _gsa), ops)
         "bool? return_softmax_lse=False) -> (Tensor, Tensor, Tensor)");
     ops.impl("npu_kv_quant_sparse_flash_attention_gsa", torch::kPrivateUse1,
              &gsa::npu_kv_quant_sparse_flash_attention_gsa);
+
+    ops.def(
+        "npu_kv_quant_sparse_flash_attention_v2("
+        "Tensor query, Tensor key, Tensor value, Tensor sparse_indices, "
+        "float scale_value, int key_quant_mode, int value_quant_mode, "
+        "Tensor? key_dequant_scale=None, Tensor? value_dequant_scale=None, "
+        "Tensor? block_table=None, Tensor? actual_seq_lengths_query=None, "
+        "Tensor? actual_seq_lengths_kv=None, Tensor? sinks=None, "
+        "int? sparse_block_size=1, str layout_query=\"BSND\", str layout_kv=\"BSND\", "
+        "int? sparse_mode=3, int? pre_tokens=9223372036854775807, "
+        "int? next_tokens=9223372036854775807, int? attention_mode=0, "
+        "int? quant_scale_repo_mode=1, int? tile_size=128, int? rope_head_dim=64, "
+        "bool? return_softmax_lse=False) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_kv_quant_sparse_flash_attention_v2", torch::kPrivateUse1,
+             &gsa::npu_kv_quant_sparse_flash_attention_v2);
 }
 
 // 导出 PyInit_gsa_ops，使 "import gsa_ops" 时 TORCH_LIBRARY 静态初始化器运行

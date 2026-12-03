@@ -219,6 +219,13 @@ struct LastChunkSourceBlock {
     const std::byte* vBase{nullptr};
 };
 
+struct  PendingLastChunkMove
+{
+    std::vector<int> moveMap;
+    std::vector<int> blockTable;
+    std::vector<LastChunkSourceBlock> sourceBlocks;
+};
+
 using PrefetchTimePoint = std::chrono::high_resolution_clock::time_point;
 
 struct PrefetchShmLayout {

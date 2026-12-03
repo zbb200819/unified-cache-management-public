@@ -196,6 +196,7 @@ enum aclDataType {
     ACL_INT8 = 2,
     ACL_INT32 = 3,
     ACL_UINT32 = 4,
+    ACL_UINT8 = 5,
     ACL_INT64 = 9,
     ACL_UINT64 = 10,
     ACL_DOUBLE = 11,
@@ -245,6 +246,7 @@ struct ScatterEmulator {
     {
         switch (dtype) {
             case ACL_BOOL:
+            case ACL_UINT8:
             case ACL_INT8: return 1;
             case ACL_FLOAT16:
             case ACL_BF16: return 2;

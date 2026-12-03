@@ -324,6 +324,14 @@ class SharedTensorVersion:
         is_prefetch = struct.unpack_from("<Q", self.shm.buf, self.is_done_offset)[0]
         return is_prefetch
 
+    def all_ranks_done(self):
+        if self.shm is None:
+            return False
+        for i in range(self.tp_size):
+            if struct.unpack_from("<Q", self.shm.buf, i * self.elements_size)[0] == 0:
+                return False
+        return True
+
     def close(self):
         """关闭当前进程的内存句柄（所有进程退出前必须调用）"""
         if self.shm is not None:

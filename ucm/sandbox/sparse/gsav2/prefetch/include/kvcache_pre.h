@@ -116,11 +116,19 @@ public:
                       const std::vector<int>& remainBlockTable, int maxIdx,
                       const std::vector<int>& slots, bool isNeedInit);
 
+    void PrepareTokensMap(int layerID, const std::string& reqID, torch::Tensor& qTopkTensor,
+                         const std::vector<int>& remainBlockTable, int maxIdx,
+                         const std::vector<int>& slots, bool isNeedInit);
+
+    void FlushTokensMap(const std::string& reqID);
+
     // SetTokensMap 分解辅助（持有方调用，内部判别式访问 per-request 状态）
     void ResetReqTokenState(const std::string& reqID, const std::vector<int>& remainBlockTable,
                             int maxIdx, const std::vector<int>& slots);
 
     void RunLastChunkMoveGuarded(int layerID, const std::string& reqID, int curTopkIndex);
+
+    bool StageLastChunkMove(int layerID, const std::string& reqID, int curTopkIndex);
 
     // kvcache dump
     void SetKvTensor(torch::Tensor kCachesTensor, torch::Tensor vCachesTensor,
@@ -169,6 +177,10 @@ public:
                     uint32_t stepTime);
 
     int CallPrefetchProcess(const TaskInfo& taskInfo, ThreadInfo& threadInfo);
+
+    void SetPrefetchStatusShm(uintptr_t statusShmPtr, int rank, int tpSize);
+
+    void MarkPrefetchStatus(uint64_t done);
 
     // set output
     void SetTopkIndices(std::string reqID, torch::Tensor& topIndices);
@@ -268,6 +280,11 @@ public:
     std::atomic<uint32_t> mPrefetchResultVersion;
     bool mIsPrefetchResultShmCreator;
     std::string mPrefetchResultShmName;
+
+    uintptr_t mPrefetchStatusShm = 0;
+    int mPrefetchStatusRank = -1;
+    int mPrefetchStatusTpSize = 0;
+
     // 服务级共享内存名前缀（源自 kv_transfer_config.engine_id
     std::string mShmPrefix;
     SharedKVPackHeader* mKVPackControl{nullptr};
@@ -296,6 +313,7 @@ public:
 
     // hash id
     std::map<std::string, std::vector<BlockId>> mAllBlocksHash;
+    std::unordered_map<std::string, std::map<int, PendingLastChunkMove>> mPendingLastChunk;
 
     // kv cache tensor and ptr
     std::vector<uint64_t> mKcachePtr;

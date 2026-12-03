@@ -1599,6 +1599,21 @@ void GSAPrefetchEngineC::SetKvBuffer(torch::Tensor kBufferHost, torch::Tensor vB
     mLogger.log(LogLevel::DEBUG, "Decode step: %u, |KVCache Prefetch| SetKvBuffer\n", mDecodeStep);
 }
 
+void GSAPrefetchEngineC::SetPrefetchStatusShm(uintptr_t statusShmPtr, int rank, int tpSize)
+{
+    mPrefetchStatusShm = statusShmPtr;
+    mPrefetchStatusRank = rank;
+    mPrefetchStatusTpSize = tpSize;
+}
+
+void GSAPrefetchEngineC::MarkPrefetchStatus(uint64_t done)
+{
+    if (mPrefetchStatusRank == 0 || mPrefetchStatusRank < 0) { return; }
+    auto* p = reinterpret_cast<uint64_t*>(mPrefetchStatusShm +
+                                          static_cast<uintptr_t>(mPrefetchStatusRank) * 8);
+    __atomic_store_n(p, done, __ATOMIC_RELEASE);
+}
+
 void GSAPrefetchEngineC::SubmitTask(std::vector<int>& topkLensInput, std::vector<int>& bsIndexInput,
                                     std::vector<std::string>& reqIDList, torch::Tensor& topkLists,
                                     std::vector<bool>& isIndexerOffload, std::vector<int>& seqLens,
@@ -1626,6 +1641,7 @@ void GSAPrefetchEngineC::SubmitTask(std::vector<int>& topkLensInput, std::vector
     }
     TaskInfo inputInfo(totalTaskNum, -1, topkLists, topkLensInput, bsIndexInput, reqIDList);
     mIsPrefetchRunning.store(true, std::memory_order_release);
+    MarkPrefetchStatus(0);
     mIsIndexerOffload = isIndexerOffload;
     SyncIndexerSubmitState(reqIDList, seqLens);
     mTaskManger->SubmitTask(inputInfo, MultiBSThreadFun);

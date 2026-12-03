@@ -1300,6 +1300,24 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         )
         scheduler_output.ec_connector_metadata = ec_meta
 
+    if has_ucm_sparse():
+        ucm = get_ucm_sparse()
+        if getattr(ucm, "is_decode_node", False):
+            for _rid in self.finished_req_ids:
+                ucm.free_indexer_slots(_rid)
+            ucm.sync_scheduler_state(scheduler_output, self.requests)
+            scheduler_output.req_indexer_slots = ucm.allocate_indexer_slots(
+                scheduler_output, self.requests
+            )
+            scheduler_output.gsa_is_prefetch_token = ucm.get_gsa_is_prefetch_token(scheduler_output)
+            scheduler_output.req_block_hashes = ucm.collect_block_hashes(
+                scheduler_output, self.requests, self.connector
+            )
+            scheduler_output.gsa_collect_meta = ucm.build_gsa_collect_meta(
+                scheduler_output, self.requests, scheduler_output.gsa_is_prefetch_token
+            )
+        scheduler_output._gsa_sched_done = True
+
     # Connector-only block state must not be dispatched to workers.
     scheduler_output.kv_connector_block_state = None
 

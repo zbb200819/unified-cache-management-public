@@ -44,6 +44,11 @@ if [ "$BUILD_KERNEL" = "true" ]; then
     ASCEND_DIR="$ROOT_DIR/ascend"
     GSA_OPS="kv_quant_sparse_flash_attention_gsa;kv_quant_sparse_flash_attention_v2;lightning_indexer_v2;quant_lightning_indexer_v2"
 
+    if [ "$SOC_VERSION" != "ascend950" ]; then
+        GSA_OPS="kv_quant_sparse_flash_attention_gsa;lightning_indexer_v2;quant_lightning_indexer_v2"
+        echo "[GSA] kv_quant_sparse_flash_attention_v2 is ascend950-only; skip on $SOC_VERSION"
+    fi
+
     case "$SOC_VERSION" in
         ascend910b)    SOC_ARG="ascend910b" ;;
         ascend910_93)  SOC_ARG="ascend910_93" ;;

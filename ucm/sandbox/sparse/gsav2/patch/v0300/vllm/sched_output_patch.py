@@ -1,4 +1,4 @@
-"""Add ``req_sparsed_slots`` / ``use_pmr`` fields to vLLM 0.30.0 ``SchedulerOutput``.
+"""Add ``req_sparsed_slots`` fields to vLLM 0.30.0 ``SchedulerOutput``.
 
 Replicates the ``vllm/v1/core/sched/output.py`` hunk of
 ``vllm-adapt-1020-c8.patch`` at runtime so no ``git apply`` is needed.
@@ -18,10 +18,16 @@ logger = init_logger(__name__)
 def _make_patched_init(orig_init):
     def patched_init(self, *args, **kwargs):
         req_sparsed_slots = kwargs.pop("req_sparsed_slots", None)
-        use_pmr = kwargs.pop("use_pmr", False)
+        gsa_collect_meta = kwargs.pop("gsa_collect_meta", None)
+        gsa_is_prefetch_token = kwargs.pop("gsa_is_prefetch_token", None)
+        req_indexer_slots = kwargs.pop("req_indexer_slots", None)
+        req_block_hashes = kwargs.pop("req_block_hashes", None)
         orig_init(self, *args, **kwargs)
         self.req_sparsed_slots = req_sparsed_slots
-        self.use_pmr = use_pmr
+        self.gsa_collect_meta = gsa_collect_meta
+        self.gsa_is_prefetch_token = gsa_is_prefetch_token
+        self.req_indexer_slots = req_indexer_slots
+        self.req_block_hashes = req_block_hashes
 
     return patched_init
 
@@ -37,5 +43,5 @@ def _patch_sched_output(mod):
         _make_patched_init(mod.SchedulerOutput.__init__),
     )
     logger.info(
-        "UCM GSA SchedulerOutput req_sparsed_slots/use_pmr fields patch applied"
+        "UCM GSA SchedulerOutput req_sparsed_slots fields patch applied"
     )

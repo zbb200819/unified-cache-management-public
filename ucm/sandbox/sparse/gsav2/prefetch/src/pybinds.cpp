@@ -135,7 +135,11 @@ void registerPrefetchEngine(pybind11::module_& m)
              pybind11::arg("block_idxs"), pybind11::arg("k_addrs"), pybind11::arg("v_addrs"))
         .def("set_last_indexer_block", &ucmprefetch::GSAPrefetchEngineC::SetLastIndexerBlock,
              pybind11::arg("req_id"), pybind11::arg("block_idxs"), pybind11::arg("indexer_addrs"))
+        .def("set_prefetch_status_shm", &ucmprefetch::GSAPrefetchEngineC::SetPrefetchStatusShm,
+             pybind11::arg("status_shm_ptr"), pybind11::arg("rank"), pybind11::arg("tp_size"))
         .def("set_tokens_map", &ucmprefetch::GSAPrefetchEngineC::SetTokensMap)
+        .def("prepare_tokens_map", &ucmprefetch::GSAPrefetchEngineC::PrepareTokensMap)
+        .def("flush_tokens_map", &ucmprefetch::GSAPrefetchEngineC::FlushTokensMap)
         // HBM 驱逐模式：mode 1 = decay（全部层启用衰减驱逐 + Budget5120 分层窗口），
         // 其他值 = lru（默认，与原实现一致）。需在首个 set_tokens_map 之前调用。
         .def("set_hbm_evict_mode", &ucmprefetch::GSAPrefetchEngineC::SetHbmEvictMode,
