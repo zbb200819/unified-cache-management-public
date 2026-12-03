@@ -2992,7 +2992,7 @@ class GSAV2(UcmSparseBase):
                 ])
             if st.is_gsa_init and not stage_prefill:
                 prefetch_topk.append(
-                    list(range(query_locals[idx], query_locals[idx + 1]))
+                    [list(range(query_locals[idx], query_locals[idx + 1])), rid]
                 )
                 swap_pairs.append(
                     [len(swap_tokens), len(swap_tokens) + self.num_spec_tokens, rid]
