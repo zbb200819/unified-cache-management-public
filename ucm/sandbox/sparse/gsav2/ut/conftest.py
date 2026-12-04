@@ -140,7 +140,11 @@ def install_stubs():
     _mod("vllm_ascend")
     _mod("vllm_ascend.attention")
     _mod("vllm_ascend.attention.utils", get_sfa_qsfa_packed_head_dim=lambda k, q: k + q)
-    _mod("vllm_ascend.cpu_binding", CpuAlloc=fakes.FakeCpuAlloc)
+    _mod(
+        "vllm_ascend.cpu_binding",
+        CpuAlloc=fakes.FakeCpuAlloc,
+        DeviceInfo=lambda: SimpleNamespace(running_npu_list=[0]),
+    )
     _mod(
         "vllm_ascend.utils",
         AscendDeviceType=SimpleNamespace(A5="A5", A2="A2"),

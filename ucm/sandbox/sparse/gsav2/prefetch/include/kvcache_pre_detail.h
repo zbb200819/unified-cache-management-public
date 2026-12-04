@@ -142,6 +142,7 @@ enum class UReqLockSite : size_t {
     IndexerLoadResolve,       // indexer worker 装载计划解析（表查找+任务组装）
     ProcessPrefetchRequest,   // prefetch worker（rank0，OMP 域内最小临界区）
     ReadPrefetchResults,      // prefetch worker（rank!=0）
+    GetSlotToGlobal,          // Python MST（prefetch 完成后的只读映射快照）
     Count
 };
 

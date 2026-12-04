@@ -103,6 +103,27 @@ TEST_F(GSAEngineTest, GetSelfRawReturnsEngineAddress)
     EXPECT_EQ(engine_->GetSelfRaw(), reinterpret_cast<uintptr_t>(engine_.get()));
 }
 
+/* ---- MST slot -> global token read-only snapshot ---- */
+
+TEST_F(GSAEngineTest, GetSlotToGlobalReturnsCopyAndRejectsInvalidLookup)
+{
+    engine_ = MakeEngine();
+    EXPECT_TRUE(engine_->GetSlotToGlobal("missing", 0).empty());
+
+    engine_->mHBMMangers["req1"].resize(engine_->mTopkIndexerNum);
+    auto manager = std::make_unique<HBMManagerLayered>();
+    manager->mSlotToGlobal = {3, 1, 4};
+    engine_->mHBMMangers["req1"][0] = std::move(manager);
+
+    auto snapshot = engine_->GetSlotToGlobal("req1", 0);
+    EXPECT_EQ(snapshot, (std::vector<int>{3, 1, 4}));
+    snapshot[0] = 99;
+    EXPECT_EQ(engine_->GetSlotToGlobal("req1", 0)[0], 3);
+    EXPECT_TRUE(engine_->GetSlotToGlobal("req1", -1).empty());
+    EXPECT_TRUE(engine_->GetSlotToGlobal("req1", engine_->mTopkIndexerNum).empty());
+    EXPECT_TRUE(engine_->GetSlotToGlobal("req1", 1).empty());  // null manager
+}
+
 /* ---- SetBlocksMap validation ---- */
 
 TEST_F(GSAEngineTest, SetBlocksMapRejectsKAddrsSizeMismatch)

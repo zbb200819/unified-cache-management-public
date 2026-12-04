@@ -219,6 +219,7 @@ class FakeEngineC:
         self.store_v1_ptr = 0
         self.self_ptr = 0x1234
         self.layer_window = 5120
+        self.slot_to_global = {}
 
     # -- 状态查询（脚本化） --
     @staticmethod
@@ -246,6 +247,10 @@ class FakeEngineC:
     def get_layer_window(self, layer_id):
         self.calls.append(("get_layer_window", (layer_id, ), {}))
         return self.layer_window
+
+    def get_slot_to_global(self, req_id, topk_index):
+        self.calls.append(("get_slot_to_global", (req_id, topk_index), {}))
+        return list(self.slot_to_global.get((req_id, topk_index), []))
 
     def called(self, name):
         return [c for c in self.calls if c[0] == name]

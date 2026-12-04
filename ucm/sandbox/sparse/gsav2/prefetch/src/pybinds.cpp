@@ -147,6 +147,8 @@ void registerPrefetchEngine(pybind11::module_& m)
         .def("get_layer_window", &ucmprefetch::GSAPrefetchEngineC::GetLayerWindow,
              pybind11::arg("layer_id"))
         .def("get_hbm_evict_mode", &ucmprefetch::GSAPrefetchEngineC::GetHbmEvictMode)
+        .def("get_slot_to_global", &ucmprefetch::GSAPrefetchEngineC::GetSlotToGlobal,
+             pybind11::arg("req_id"), pybind11::arg("topk_index"))
         .def("del_blocks_map", &ucmprefetch::GSAPrefetchEngineC::DelBlocksMap)
         .def("set_topk_indices", &ucmprefetch::GSAPrefetchEngineC::SetTopkIndices)
         .def("pre_swap_tokens", &ucmprefetch::GSAPrefetchEngineC::PreSwapTokens)

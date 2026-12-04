@@ -300,6 +300,22 @@ class GSAReqStat:
     def get_seq_len(self) -> int:
         return self.num_computed_tokens + self.num_scheduled_tokens
 
+    def validate_fixed_q(self, expected_q: int) -> None:
+        """已初始化 GSA decode 请求必须由 scheduler 调度完整的固定 Q 行。"""
+        if (
+            expected_q == 1
+            or not self.is_gsa_init
+            or not self.is_gsa()
+            or self.stage() != SequenceStage.DECODE
+        ):
+            return
+        if self.num_scheduled_tokens != expected_q:
+            raise RuntimeError(
+                "GSA fixed-Q contract violated: "
+                f"req={self.req_id} scheduled={self.num_scheduled_tokens} "
+                f"expected={expected_q}"
+            )
+
     def set_block_hashes(self, request):
         if self.block_hashes is not None:
             return
@@ -649,6 +665,10 @@ class GSAV2(UcmSparseBase):
         self.ucm_task_id = {}
         self._sched_collect_meta = None
         self._async_prefetch_status = False
+        self._mst_kv_check_enabled = (
+            os.environ.get("UCM_GSA_KVCACHE_MST", "0") == "1"
+        )
+        self._mst_kv_snapshots = {}
 
     def _init_speculative_config(self, vllm_config: VllmConfig):
         self.num_spec_tokens = 1
@@ -1790,6 +1810,7 @@ class GSAV2(UcmSparseBase):
     ) -> int:
         if not (req_meta.is_gsa() and req_meta.is_gsa_init):
             return req_cnt
+        req_meta.validate_fixed_q(self.num_spec_tokens)
         if self.is_prefetch_token:
             tmp = req_meta.use_tokens
             req_meta.use_tokens = req_meta.prefetch_use_token
@@ -1908,6 +1929,9 @@ class GSAV2(UcmSparseBase):
             prefetch_req_pre = 0
             start = time.perf_counter()
         self._update_prefetch_status_all(sched_is_prefetch)
+        if self.is_prefetch_token and self._mst_kv_check_enabled:
+            # 在 scheduler/normal 两种 collect 路径之前统一校验上一轮 prefetch。
+            self._mst_verify_prefetch_kv()
         if IS_PERFORMANCE_LOG:
             time_get_status = (time.perf_counter() - start) * 1_000_000
             start = time.perf_counter()
@@ -2070,6 +2094,7 @@ class GSAV2(UcmSparseBase):
         return gsa_meta
 
     def _release_preempted_gsa_stats(self, req_id):
+        self._mst_kv_snapshots.pop(req_id, None)
         if req_id not in self.gsa_stats:
             return
         stats = self.gsa_stats.pop(req_id)
@@ -2596,6 +2621,204 @@ class GSAV2(UcmSparseBase):
             return (time.perf_counter() - start) * 1_000_000
         return 0
 
+    def _mst_gather_cache_blocks(self, cache, blocks, req_id, layer_id, tensor_name):
+        """按物理块展开 cache 为 token 维在前的张量，并校验块索引。"""
+        if cache.ndim < 2 or cache.shape[1] != self.block_size:
+            raise RuntimeError(
+                f"[GSA KV MST] invalid {tensor_name} cache shape: req_id={req_id} "
+                f"layer={layer_id} shape={tuple(cache.shape)} block_size={self.block_size}"
+            )
+        block_ids = [int(block) for block in blocks]
+        if not block_ids or any(
+            block < 0 or block >= cache.shape[0] for block in block_ids
+        ):
+            raise RuntimeError(
+                f"[GSA KV MST] invalid {tensor_name} block table: req_id={req_id} "
+                f"layer={layer_id} blocks={block_ids} cache_blocks={cache.shape[0]}"
+            )
+        indices = torch.tensor(block_ids, dtype=torch.long, device=cache.device)
+        selected = cache.index_select(0, indices)
+        return selected.reshape((-1,) + tuple(selected.shape[2:]))
+
+    def _mst_capture_warmup_kv(self):
+        """在 prefill 最后一块落盘前保存请求全量 prompt K/V 的独立 CPU 副本。"""
+        for warmup_info in self.warmup_topk:
+            req_id = warmup_info[2]
+            req_meta = self.gsa_metadata.gsa_stats[req_id]
+            num_tokens = req_meta.num_prompt_tokens
+            num_blocks = math.ceil(num_tokens / self.block_size)
+            # _get_vllm_blocks 会裁掉 MTP lookahead；只取 prompt 实际覆盖的块。
+            blocks = list(self._get_vllm_blocks(req_meta))[:num_blocks]
+            if len(blocks) != num_blocks:
+                raise RuntimeError(
+                    f"[GSA KV MST] prompt block table too short: req_id={req_id} "
+                    f"need={num_blocks} actual={len(blocks)}"
+                )
+            layers = [None] * self.layer_num
+            cpu_bytes = 0
+            for layer_id in range(self.layer_num):
+                kv_cache = self.kv_caches[layer_id]
+                if kv_cache is None:
+                    continue
+                saved = []
+                for tensor_id, tensor_name in ((0, "K"), (1, "V")):
+                    if tensor_id == 1 and self.enable_sparse_sfa_c8:
+                        saved.append(None)
+                        continue
+                    flat = self._mst_gather_cache_blocks(
+                        kv_cache[tensor_id], blocks, req_id, layer_id, tensor_name
+                    )
+                    # copy=True 对 CPU-only UT 同样保证与原始 cache 完全脱钩。
+                    snapshot = flat[:num_tokens].to(device="cpu", copy=True).contiguous()
+                    saved.append(snapshot)
+                    cpu_bytes += snapshot.numel() * snapshot.element_size()
+                layers[layer_id] = tuple(saved)
+            self._mst_kv_snapshots[req_id] = layers
+            self.log.info(
+                f"[GSA KV MST] captured req_id={req_id} prompt_tokens={num_tokens} "
+                f"blocks={num_blocks} cpu_bytes={cpu_bytes}"
+            )
+
+    def _mst_verify_prefetch_kv(self):
+        """prefetch 完成后按 token slot→global 映射校验稀疏 KV。"""
+        active = []
+        for req_id in self.req_ids_bs:
+            req_meta = self.gsa_metadata.gsa_stats.get(req_id)
+            if req_meta is None or not req_meta.is_gsa() or not req_meta.is_gsa_init:
+                continue
+            layers = self._mst_kv_snapshots.get(req_id)
+            if layers is None:
+                raise RuntimeError(
+                    f"[GSA KV MST] missing warmup snapshot: req_id={req_id}; "
+                    "enable UCM_GSA_KVCACHE_MST before prefill warmup"
+                )
+            active.append((req_id, req_meta, layers))
+        if not active:
+            return
+
+        # mIsPrefetchRunning 只表示 worker 生命周期；这里还需等待 scatter 写入可见。
+        torch.npu.synchronize()
+        engine = self.prefetch_engine.prefetch_engine_c
+        for req_id, req_meta, layers in active:
+            mappings = {}
+            checked_layers = 0
+            compared_tokens = 0
+            skipped_slots = 0
+            for layer_id in range(self.layer_num):
+                kv_cache = self.kv_caches[layer_id]
+                if kv_cache is None:
+                    continue
+                if layer_id >= len(layers) or layers[layer_id] is None:
+                    raise RuntimeError(
+                        f"[GSA KV MST] missing layer snapshot: req_id={req_id} layer={layer_id}"
+                    )
+                if layer_id >= len(self.topk_layer_map):
+                    raise RuntimeError(
+                        f"[GSA KV MST] missing topk layer map: req_id={req_id} layer={layer_id}"
+                    )
+                topk_index = self.topk_layer_map[layer_id]
+                if topk_index not in mappings:
+                    mapping = engine.get_slot_to_global(req_id, topk_index)
+                    if not mapping:
+                        raise RuntimeError(
+                            f"[GSA KV MST] empty slot mapping: req_id={req_id} "
+                            f"layer={layer_id} topk_index={topk_index}"
+                        )
+                    mappings[topk_index] = mapping
+                compared, skipped = self._mst_verify_layer_kv(
+                    req_id,
+                    layer_id,
+                    req_meta.blocks,
+                    mappings[topk_index],
+                    layers[layer_id],
+                )
+                checked_layers += 1
+                compared_tokens += compared
+                skipped_slots += skipped
+            self.log.info(
+                f"[GSA KV MST] PASS req_id={req_id} layers={checked_layers} "
+                f"token_layers={compared_tokens} skipped_slots={skipped_slots}"
+            )
+
+    def _mst_verify_layer_kv(self, req_id, layer_id, blocks, slot_to_global, saved):
+        if len(slot_to_global) % self.block_size != 0:
+            raise RuntimeError(
+                f"[GSA KV MST] unaligned slot mapping: req_id={req_id} layer={layer_id} "
+                f"mapping_slots={len(slot_to_global)} block_size={self.block_size}"
+            )
+        sparse_block_count = len(slot_to_global) // self.block_size
+        blocks = list(blocks)
+        if len(blocks) < sparse_block_count:
+            raise RuntimeError(
+                f"[GSA KV MST] sparse block table too short: req_id={req_id} layer={layer_id} "
+                f"need={sparse_block_count} actual={len(blocks)}"
+            )
+        sparse_blocks = blocks[:sparse_block_count]
+        global_ids = torch.tensor(slot_to_global, dtype=torch.long)
+        valid = (global_ids >= 0) & (global_ids < saved[0].shape[0])
+        valid_slots = valid.nonzero(as_tuple=False).flatten()
+        skipped = len(slot_to_global) - int(valid_slots.numel())
+        if valid_slots.numel() == 0:
+            return 0, skipped
+
+        expected_ids = global_ids.index_select(0, valid_slots)
+        for tensor_id, tensor_name in ((0, "K"), (1, "V")):
+            expected_all = saved[tensor_id]
+            if expected_all is None:
+                continue
+            flat = self._mst_gather_cache_blocks(
+                self.kv_caches[layer_id][tensor_id],
+                sparse_blocks,
+                req_id,
+                layer_id,
+                tensor_name,
+            )
+            actual = flat.index_select(
+                0, valid_slots.to(device=flat.device)
+            ).cpu()
+            expected = expected_all.index_select(0, expected_ids)
+            self._mst_assert_kv_equal(
+                actual,
+                expected,
+                req_id,
+                layer_id,
+                tensor_name,
+                valid_slots,
+                global_ids,
+            )
+        return int(valid_slots.numel()), skipped
+
+    def _mst_assert_kv_equal(
+        self, actual, expected, req_id, layer_id, tensor_name, valid_slots, global_ids
+    ):
+        if actual.dtype != expected.dtype or actual.shape != expected.shape:
+            raise RuntimeError(
+                f"[GSA KV MST] {tensor_name} metadata mismatch: req_id={req_id} "
+                f"layer={layer_id} actual_shape={tuple(actual.shape)} "
+                f"expected_shape={tuple(expected.shape)} actual_dtype={actual.dtype} "
+                f"expected_dtype={expected.dtype}"
+            )
+        # 按位比较支持 bf16/fp8，且相同 NaN 位型不会被误判为数值不等。
+        actual_bytes = actual.contiguous().view(torch.uint8)
+        expected_bytes = expected.contiguous().view(torch.uint8)
+        if torch.equal(actual_bytes, expected_bytes):
+            return
+        token_bytes = actual_bytes.reshape(actual.shape[0], -1)
+        expected_token_bytes = expected_bytes.reshape(expected.shape[0], -1)
+        bad_tokens = (token_bytes != expected_token_bytes).any(dim=1).nonzero(
+            as_tuple=False
+        ).flatten()
+        first = int(bad_tokens[0])
+        sparse_slot = int(valid_slots[first])
+        global_token = int(global_ids[sparse_slot])
+        raise RuntimeError(
+            f"[GSA KV MST] {tensor_name} mismatch: req_id={req_id} layer={layer_id} "
+            f"mismatch_tokens={bad_tokens.numel()} first_sparse_slot={sparse_slot} "
+            f"global_token={global_token} "
+            f"sparse_block={sparse_slot // self.block_size} "
+            f"token_offset={sparse_slot % self.block_size}"
+        )
+
     def _get_vllm_blocks(self, req_meta):
         if IS_INDEXER_OFFLOAD:
             slot_len = len(req_meta.slab_host_slot)
@@ -2639,6 +2862,8 @@ class GSAV2(UcmSparseBase):
             start_total = time.perf_counter()
             start = time.perf_counter()
         torch.npu.synchronize()
+        if self._mst_kv_check_enabled:
+            self._mst_capture_warmup_kv()
         warmup_topk_len = 0
         for info in self.warmup_topk:
             warmup_topk_len += info[1]
@@ -2680,7 +2905,7 @@ class GSAV2(UcmSparseBase):
         if IS_PERFORMANCE_LOG:
             start = time.perf_counter()
         self._refresh_indexer_state(rec_result)
-        if self.rank == 0:
+        if IS_PERFORMANCE_LOG and self.rank == 0:
             elapsed = (time.perf_counter() - start) * 1_000_000
         if IS_PERFORMANCE_LOG:
             time_deal_indexer = (time.perf_counter() - start) * 1_000_000
@@ -2729,6 +2954,7 @@ class GSAV2(UcmSparseBase):
         index_list = []
         for index, req_id in enumerate(req_id_list):
             req_meta = self.gsa_metadata.gsa_stats[req_id]
+            req_meta.validate_fixed_q(self.num_spec_tokens)
             index_in_batch = req_meta.index_in_batch
             req_meta.prefetch_topk_step = self.prefetch_engine.step_time
             if self.num_spec_tokens != 1 and rec_result is not None:
@@ -2843,6 +3069,7 @@ class GSAV2(UcmSparseBase):
         self.gsa_stats.pop(request_id, None)
 
     def request_finished_in_worker(self, request_id: ReqType):
+        self._mst_kv_snapshots.pop(request_id, None)
         if not IS_OPEN_GSA or not self.is_decode_node:
             return
         while self.prefetch_engine.prefetch_engine_c.get_prefetch_status():
@@ -2900,6 +3127,7 @@ class GSAV2(UcmSparseBase):
                 and st.num_output_tokens >= 1
             ):
                 st.is_gsa_init = True
+            st.validate_fixed_q(self.num_spec_tokens)
 
     def allocate_indexer_slots(self, scheduler_output, requests):
         if not IS_OPEN_GSA or not self.is_decode_node or not IS_SCHED_INDEXER_SLOTS:
@@ -2991,11 +3219,12 @@ class GSAV2(UcmSparseBase):
                     rid,
                 ])
             if st.is_gsa_init and not stage_prefill:
+                st.validate_fixed_q(self.num_spec_tokens)
                 prefetch_topk.append(
                     [list(range(query_locals[idx], query_locals[idx + 1])), rid]
                 )
                 swap_pairs.append(
-                    [len(swap_tokens), len(swap_tokens) + self.num_spec_tokens, rid]
+                    [len(swap_tokens), len(swap_tokens) + self.num_spec_tokens]
                 )
                 use_req_ids.append(rid)
                 seq_lens.append(st.num_output_tokens + GSA_SPARSE_LEN)

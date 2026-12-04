@@ -68,6 +68,33 @@ constexpr auto kKVPackTimeout = std::chrono::seconds(30);
 constexpr auto kKVPackPollInterval = std::chrono::microseconds(100);
 using KVPackClock = std::chrono::steady_clock;
 
+// worker 正常返回或异常展开时都必须释放 running 状态并唤醒等待者。
+class RunningFlagGuard {
+public:
+    RunningFlagGuard(std::atomic<bool>& running, std::mutex& mutex,
+                     std::condition_variable& condition)
+        : running_(running), mutex_(mutex), condition_(condition)
+    {
+    }
+
+    ~RunningFlagGuard()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_.store(false, std::memory_order_release);
+        }
+        condition_.notify_all();
+    }
+
+    RunningFlagGuard(const RunningFlagGuard&) = delete;
+    RunningFlagGuard& operator=(const RunningFlagGuard&) = delete;
+
+private:
+    std::atomic<bool>& running_;
+    std::mutex& mutex_;
+    std::condition_variable& condition_;
+};
+
 KVPackRankState* KVPackStates(SharedKVPackHeader* header)
 {
     void* statesPtr = header + 1;
@@ -280,6 +307,8 @@ float average2d(const std::vector<std::vector<float>>& matrix)
 void MultiBSThreadFun(const TaskInfo& taskInfo, ThreadInfo& threadInfo)
 {
     GSAPrefetchEngineC* engine = static_cast<GSAPrefetchEngineC*>(threadInfo.args_);
+    RunningFlagGuard runningGuard(engine->mIsPrefetchRunning, engine->mTaskDoneMutex,
+                                  engine->mPrefetchDoneCv);
     int ret = engine->CallPrefetchProcess(taskInfo, threadInfo);
     engine->MarkPrefetchStatus(1);
     if (ret != 0) {
@@ -294,17 +323,13 @@ void MultiBSThreadFun(const TaskInfo& taskInfo, ThreadInfo& threadInfo)
         // 与其无锁 IO 段迭代的 use-after-free；只门控对侧 worker。
         if (!engine->GetIndexerStatus()) { engine->DelReqIDRun(); }
     }
-    // 状态位在 mTaskDoneMutex 内翻转、锁外 notify（杜绝丢唤醒）。
-    {
-        std::lock_guard<std::mutex> doneLock(engine->mTaskDoneMutex);
-        engine->mIsPrefetchRunning.store(false, std::memory_order_release);
-    }
-    engine->mPrefetchDoneCv.notify_all();
 }
 
 void MultiBSThreadFunIndexer(const TaskInfo& taskInfo, ThreadInfo& threadInfo)
 {
     GSAPrefetchEngineC* engine = static_cast<GSAPrefetchEngineC*>(threadInfo.args_);
+    RunningFlagGuard runningGuard(engine->mIsIndexerLoadRunning, engine->mTaskDoneMutex,
+                                  engine->mIndexerDoneCv);
     int ret = engine->IndexerLoadProcess(taskInfo, threadInfo);
     if (ret != 0) {
         engine->mLogger.log(LogLevel::ERROR,
@@ -312,12 +337,6 @@ void MultiBSThreadFunIndexer(const TaskInfo& taskInfo, ThreadInfo& threadInfo)
                             "ret=%d\n",
                             taskInfo.taskID, ret);
     }
-    // 与 MultiBSThreadFun 尾部同协议：mutex 内翻转、锁外 notify。
-    {
-        std::lock_guard<std::mutex> doneLock(engine->mTaskDoneMutex);
-        engine->mIsIndexerLoadRunning.store(false, std::memory_order_release);
-    }
-    engine->mIndexerDoneCv.notify_all();
 }
 
 enum class ModelInfoIndex {
@@ -377,7 +396,7 @@ void GSAPrefetchEngineC::DumpUReqLockStats()
         "SetIndexerMap",     "UpdateIndexerMap",    "SubmitTaskIndexer", "SetTopkIndices",
         "ResetReqTokenState", "ProcessTokensMapTopk", "RunLastChunkMoveGuarded",
         "IndexerInitLoad",   "SubmitTask",          "IndexerLoadProcess", "IndexerLoadResolve",
-        "ProcessPrefetchRequest", "ReadPrefetchResults",
+        "ProcessPrefetchRequest", "ReadPrefetchResults", "GetSlotToGlobal",
     };
     static_assert(sizeof(kUReqLockSiteNames) / sizeof(kUReqLockSiteNames[0]) ==
                       static_cast<size_t>(UReqLockSite::Count),
@@ -997,6 +1016,20 @@ int GSAPrefetchEngineC::GetLayerWindow(int layerId) const
     if (win < 1) { win = 1; }
     if (win > static_cast<int>(mSpaTopkLen)) { win = static_cast<int>(mSpaTopkLen); }
     return win;
+}
+
+std::vector<int> GSAPrefetchEngineC::GetSlotToGlobal(const std::string& reqID, int topkIndex)
+{
+    /* Python 仅在上一轮 prefetch 已完成且 NPU 已同步后调用；锁内返回值拷贝，
+     * 防止请求清理释放 manager 后 Python 仍持有悬垂引用。 */
+    UReqLockGuard lock(mUpdateReqMutex, UReqLockStatsAt(UReqLockSite::GetSlotToGlobal));
+    auto managersIt = mHBMMangers.find(reqID);
+    if (managersIt == mHBMMangers.end() || topkIndex < 0 ||
+        static_cast<size_t>(topkIndex) >= managersIt->second.size()) {
+        return {};
+    }
+    auto& manager = managersIt->second[static_cast<size_t>(topkIndex)];
+    return manager ? manager->mSlotToGlobal : std::vector<int>{};
 }
 
 int GSAPrefetchEngineC::AcquireQTopkView(torch::Tensor& qTopkTensor, const std::string& reqID,

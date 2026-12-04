@@ -195,6 +195,10 @@ public:
 
     int GetLayerWindow(int layerId) const;
 
+    // MST 只读快照：topkIndex 使用 mTopkLayerMap 映射后的索引空间。
+    // 返回常规 token slot -> global token id 的值拷贝；请求/管理层未就绪时返回空表。
+    std::vector<int> GetSlotToGlobal(const std::string& reqID, int topkIndex);
+
     void PreSwapTokens(std::vector<uintptr_t>& useTokenPtrs, std::vector<int32_t>& seqLens,
                        std::vector<std::vector<int>>& swapIndex,
                        std::vector<uintptr_t>& spaTokensPtr, std::vector<std::string>& reqIDs,

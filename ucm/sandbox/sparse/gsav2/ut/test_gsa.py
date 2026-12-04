@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import ucm.sandbox.sparse.gsav2.gsa as gsa_mod
+import ucm.sparse.utils as sparse_utils
 from ucm.sparse.base import UcmSparseRole
 
 
@@ -48,6 +49,17 @@ class TestModuleLevel:
         monkeypatch.undo()
         importlib.reload(gsa_mod)
         assert gsa_mod.torch_npu is not None
+
+    def test_env_int_reads_numeric_value_and_default(self, monkeypatch):
+        monkeypatch.setenv("UCM_TEST_INT", "4096")
+        assert sparse_utils._env_int("UCM_TEST_INT", 8192) == 4096
+        monkeypatch.delenv("UCM_TEST_INT")
+        assert sparse_utils._env_int("UCM_TEST_INT", 8192) == 8192
+
+    def test_env_int_rejects_non_numeric_value(self, monkeypatch):
+        monkeypatch.setenv("UCM_TEST_INT", "true")
+        with pytest.raises(ValueError, match="UCM_TEST_INT must be an integer"):
+            sparse_utils._env_int("UCM_TEST_INT", 8192)
 
 
 class TestSmallClasses:
@@ -208,6 +220,25 @@ class TestGSAReqStat:
         assert stat.get_spase_len() == 5 + gsa_mod.GSA_SPARSE_LEN
         stat.num_prompt_tokens = 10  # 非 GSA → num_computed_tokens
         assert stat.get_spase_len() == 100
+
+    def test_fixed_q_contract(self, monkeypatch):
+        monkeypatch.setattr(gsa_mod, "SEG_PREFILL_THRESHOLD", 64)
+        stat = self._stat(
+            num_prompt_tokens=200,
+            num_computed_tokens=200,
+            num_scheduled_tokens=3,
+            num_output_tokens=1,
+            is_gsa_init=True,
+        )
+        stat.validate_fixed_q(3)
+        stat.num_scheduled_tokens = 2
+        with pytest.raises(
+            RuntimeError,
+            match="fixed-Q contract violated: req=r1 scheduled=2 expected=3",
+        ):
+            stat.validate_fixed_q(3)
+        stat.is_gsa_init = False
+        stat.validate_fixed_q(3)  # warmup/未初始化请求不受 decode 固定 Q 约束
 
     def test_add_req_new_normal(self):
         stat = self._stat()
@@ -1331,6 +1362,17 @@ class TestModelInputPipeline:
         assert use_req_ids == ["r1"]
         assert g.swap_index == [0]
 
+    def test_collect_gsa_tokens_rejects_partial_q(self, make_gsa, monkeypatch):
+        monkeypatch.setattr(gsa_mod, "SEG_PREFILL_THRESHOLD", 64)
+        g = make_gsa(speculative=fakes.FakeSpeculativeConfig(2))
+        _, stat = _prime_metadata(g, scheduled=2, output=1)
+        stat.is_gsa_init = True
+        g.is_prefetch_token = False
+        with pytest.raises(RuntimeError, match="fixed-Q contract violated"):
+            g._collect_gsa_tokens(
+                "r1", stat, 0, [0, 2], 0, [], [], [], []
+            )
+
     def test_collect_gsa_tokens_not_init_early_return(self, gsa_worker):
         g = gsa_worker
         _, stat = _prime_metadata(g, output=1)
@@ -2089,6 +2131,161 @@ class TestWarmup:
 
 
 # ===========================================================================
+# MST：prefill 全量 prompt KV 快照与 prefetch 后逐 token 校验
+# ===========================================================================
+class TestMSTKVCacheCheck:
+    @pytest.fixture(autouse=True)
+    def _enable_gsa_for_small_prompts(self, monkeypatch):
+        monkeypatch.setattr(gsa_mod, "SEG_PREFILL_THRESHOLD", 0)
+
+    def _prepare_capture(self, g, prompt=130, trim_lookahead=False):
+        _, stat = _prime_metadata(
+            g,
+            prompt=prompt,
+            computed=prompt,
+            scheduled=1,
+            output=1,
+            blocks=[1, 2, 99] if trim_lookahead else [1, 2],
+        )
+        stat.is_gsa_init = True
+        stat.indexer_slab_host_slot = [10, 11]
+        if trim_lookahead:
+            g.num_spec_tokens = 3
+        g.req_ids_bs = ["r1"]
+        g.warmup_topk = [[[0], 1, "r1"]]
+        for layer in range(g.layer_num):
+            k = torch.zeros((5, 128, 1, 2), dtype=torch.float32)
+            v = torch.zeros_like(k)
+            for logical_block, physical_block in enumerate((1, 2)):
+                token = torch.arange(256, dtype=torch.float32).reshape(128, 1, 2)
+                k[physical_block] = token + logical_block * 1000 + layer * 10000
+                v[physical_block] = -token - logical_block * 1000 - layer * 10000
+            g.kv_caches[layer] = [k, v, None, None]
+        return stat
+
+    def _prepare_sparse_verification(self, g, stat):
+        saved_layers = g._mst_kv_snapshots["r1"]
+        stat.blocks = [3, 4]
+        mapping = [-1] * 256
+        mapping[0] = 129
+        mapping[1] = 0
+        mapping[2] = 9999  # 非负但越过 prompt 边界，应跳过
+        mapping[128] = 127
+        engine = g.prefetch_engine.prefetch_engine_c
+        for layer in range(g.layer_num):
+            topk_index = g.topk_layer_map[layer]
+            engine.slot_to_global[("r1", topk_index)] = mapping
+            for tensor_id in (0, 1):
+                cache = g.kv_caches[layer][tensor_id]
+                cache.zero_()
+                for slot in (0, 1, 128):
+                    cache[3 + slot // 128, slot % 128].copy_(
+                        saved_layers[layer][tensor_id][mapping[slot]]
+                    )
+        return mapping
+
+    def test_switch_defaults_off_and_env_enables(self, make_gsa, monkeypatch):
+        monkeypatch.delenv("UCM_GSA_KVCACHE_MST", raising=False)
+        g = make_gsa()
+        assert g._mst_kv_check_enabled is False
+        assert g._mst_kv_snapshots == {}
+        monkeypatch.setenv("UCM_GSA_KVCACHE_MST", "1")
+        assert make_gsa()._mst_kv_check_enabled is True
+
+    def test_warmup_captures_independent_prompt_cpu_snapshot(
+        self, gsa_worker, monkeypatch
+    ):
+        g = gsa_worker
+        stat = self._prepare_capture(g, trim_lookahead=True)
+        g._mst_kv_check_enabled = True
+        monkeypatch.setattr(g, "_warmup_dump_blocks", lambda: 0)
+        monkeypatch.setattr(g, "cal_indexer_k_repr_mean_prefill", lambda: None)
+        original = g.kv_caches[0][0][1].clone()
+
+        g.warmup()
+
+        layers = g._mst_kv_snapshots["r1"]
+        assert len(layers) == g.layer_num
+        for layer, saved in enumerate(layers):
+            assert saved[0].device.type == "cpu"
+            assert saved[0].is_contiguous()
+            assert saved[0].shape == (stat.num_prompt_tokens, 1, 2)
+            assert saved[1].shape == (stat.num_prompt_tokens, 1, 2)
+        assert torch.equal(layers[0][0][:128], original)
+        # CPU-only 路径也必须复制，而不是保存原 cache 的视图。
+        g.kv_caches[0][0].fill_(-123)
+        assert torch.equal(layers[0][0][:128], original)
+
+    def test_sparse_mapping_passes_and_skips_invalid_global_ids(self, gsa_worker):
+        g = gsa_worker
+        stat = self._prepare_capture(g)
+        g._mst_kv_check_enabled = True
+        g._mst_capture_warmup_kv()
+        mapping = self._prepare_sparse_verification(g, stat)
+
+        compared, skipped = g._mst_verify_layer_kv(
+            "r1", 0, stat.blocks, mapping, g._mst_kv_snapshots["r1"][0]
+        )
+        assert (compared, skipped) == (3, 253)
+        g._mst_verify_prefetch_kv()
+        assert len(g.prefetch_engine.prefetch_engine_c.called("get_slot_to_global")) == 2
+
+    @pytest.mark.parametrize(("tensor_id", "tensor_name"), [(0, "K"), (1, "V")])
+    def test_sparse_corruption_raises_with_mapping_location(
+        self, gsa_worker, tensor_id, tensor_name
+    ):
+        g = gsa_worker
+        stat = self._prepare_capture(g)
+        g._mst_kv_check_enabled = True
+        g._mst_capture_warmup_kv()
+        self._prepare_sparse_verification(g, stat)
+        g.kv_caches[0][tensor_id][3, 0, 0, 0] += 1
+
+        with pytest.raises(
+            RuntimeError,
+            match=(
+                rf"{tensor_name} mismatch: req_id=r1 layer=0.*"
+                r"first_sparse_slot=0 global_token=129"
+            ),
+        ):
+            g._mst_verify_prefetch_kv()
+
+    def test_sfa_c8_skips_v_snapshot(self, make_gsa):
+        g = make_gsa(additional_config={"enable_sparse_sfa_c8": True})
+        self._prepare_capture(g, prompt=128)
+        g.kv_caches[0] = [g.kv_caches[0][0]]  # 无独立 V 对象也不访问下标 1
+        g._mst_capture_warmup_kv()
+        saved = g._mst_kv_snapshots["r1"][0]
+        assert saved[0].shape == (128, 1, 2)
+        assert saved[1] is None
+
+    def test_missing_snapshot_and_empty_mapping_fail_loudly(self, gsa_worker):
+        g = gsa_worker
+        self._prepare_capture(g)
+        with pytest.raises(RuntimeError, match="missing warmup snapshot.*r1"):
+            g._mst_verify_prefetch_kv()
+
+        g._mst_kv_snapshots["r1"] = [
+            (torch.zeros(130, 1, 2), torch.zeros(130, 1, 2))
+            for _ in range(g.layer_num)
+        ]
+        with pytest.raises(RuntimeError, match="empty slot mapping.*r1"):
+            g._mst_verify_prefetch_kv()
+
+    def test_snapshots_released_on_preempt_and_finish(self, gsa_worker):
+        g = gsa_worker
+        self._prepare_capture(g)
+        g._mst_kv_snapshots["r1"] = [object()]
+        g._release_preempted_gsa_stats("r1")
+        assert g._mst_kv_snapshots == {}
+
+        # 即使 stats 已不存在，也必须清掉 CPU 快照。
+        g._mst_kv_snapshots["ghost"] = [object()]
+        g.request_finished_in_worker("ghost")
+        assert g._mst_kv_snapshots == {}
+
+
+# ===========================================================================
 # execute_finished 与预取任务提交
 # ===========================================================================
 class TestExecuteFinished:
@@ -2134,6 +2331,18 @@ class TestExecuteFinished:
         g.is_prefetch_token = False
         assert g.execute_finished(torch.arange(3)) is not None  # 无计时路径
 
+    def test_prefetch_token_branch_perf_off_nonempty(self, gsa_worker, monkeypatch):
+        monkeypatch.setattr(gsa_mod, "IS_PERFORMANCE_LOG", False)
+        g = gsa_worker
+        _, stat = _prime_metadata(g, output=1)
+        stat.is_gsa_init = True
+        g.prefetch_topk = [[[0], "r1"]]
+        g.warmup_topk = []
+        g.is_prefetch_token = True
+        idx = torch.arange(3)
+        assert g.execute_finished(idx) is idx
+        assert g.prefetch_engine.prefetch_engine_c.called("submit_prefetch_task")
+
     def test_prepare_prefetch_requests_spec1(self, gsa_worker):
         g = gsa_worker
         _, stat = _prime_metadata(g, output=1)
@@ -2147,14 +2356,14 @@ class TestExecuteFinished:
 
     def test_prepare_prefetch_requests_spec_with_rec(self, make_gsa):
         g = make_gsa(speculative=fakes.FakeSpeculativeConfig(2))  # spec=3
-        _, stat = _prime_metadata(g, output=1)
+        _, stat = _prime_metadata(g, output=1, scheduled=3)
         g.prefetch_topk = [[[0, 1, 2], "r1"]]
         rec_result = [2]
         topk_lens, req_ids, offloads, seq_lens = g._prepare_prefetch_requests(
             rec_result
         )
-        # seq = 201 - 3 + 2 + 1 = 201
-        assert seq_lens == [201]
+        # seq = 203 - 3 + 2 + 1 = 203
+        assert seq_lens == [203]
         assert g.select_gsa_prefetch_topk[:, 0].shape == (g.topk_layer_num, 1, 2048)
 
     def test_prepare_prefetch_requests_offload_flag(self, make_gsa, monkeypatch):
@@ -2256,6 +2465,58 @@ class TestSchedulerSide:
     def test_build_sparse_meta_early_return(self, gsa_worker, monkeypatch):
         monkeypatch.setattr(gsa_mod, "IS_OPEN_GSA", False)
         gsa_worker.build_sparse_meta(fakes.FakeSchedulerOutput(), {}, None, {})
+
+    def test_sync_scheduler_stats_enforces_fixed_q(self, make_gsa, monkeypatch):
+        monkeypatch.setattr(gsa_mod, "SEG_PREFILL_THRESHOLD", 64)
+        g = make_gsa(speculative=fakes.FakeSpeculativeConfig(2))
+        g.gsa_stats = {}
+        scheduler_output = fakes.FakeSchedulerOutput(
+            num_scheduled_tokens={"r1": 2}
+        )
+        scheduler_output.finished_req_ids = []
+        requests = {
+            "r1": SimpleNamespace(
+                prompt_token_ids=list(range(200)),
+                num_computed_tokens=200,
+                output_token_ids=[1],
+            )
+        }
+        with pytest.raises(RuntimeError, match="fixed-Q contract violated"):
+            g.sync_scheduler_stats(scheduler_output, requests)
+
+    def test_build_gsa_collect_meta_matches_worker_contract(
+        self, make_gsa, monkeypatch
+    ):
+        monkeypatch.setattr(gsa_mod, "SEG_PREFILL_THRESHOLD", 64)
+        monkeypatch.setattr(gsa_mod, "IS_SCHED_COLLECT", True)
+        g = make_gsa(speculative=fakes.FakeSpeculativeConfig(2))
+        md = gsa_mod.GSAMetaData(g._vllm_config, 2)
+        stat = gsa_mod.GSAReqStat("r1", g._vllm_config, 2)
+        stat.num_prompt_tokens = 200
+        stat.num_computed_tokens = 200
+        stat.num_scheduled_tokens = 3
+        stat.num_output_tokens = 1
+        stat.is_gsa_init = True
+        md.gsa_stats["r1"] = stat
+        g.gsa_stats = md.gsa_stats
+        g.gsa_metadata = md
+        scheduler_output = fakes.FakeSchedulerOutput(
+            num_scheduled_tokens={"r1": 3}
+        )
+
+        meta = g.build_gsa_collect_meta(scheduler_output, {"r1": object()}, True)
+
+        assert meta["prefetch_topk"] == [[[0, 1, 2], "r1"]]
+        assert meta["swap_pairs"] == [[0, 3]]
+        assert meta["swap_tokens"] == [0, 1, 2]
+        assert meta["use_req_ids"] == ["r1"]
+        assert meta["seq_lens"] == [1 + gsa_mod.GSA_SPARSE_LEN]
+
+        # 直接交给 worker 消费，验证 req_id 选列和二元整数 swap range 契约。
+        g.prefetch_topk = meta["prefetch_topk"]
+        _, req_ids, _, seq_lens = g._prepare_prefetch_requests([2])
+        assert req_ids == ["r1"]
+        assert seq_lens == [203]
 
     def test_build_sparse_meta_full(self, gsa_worker, monkeypatch):
         g = gsa_worker

@@ -23,6 +23,17 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_int(name: str, default: int) -> int:
+    """Read an integer without silently converting numeric values to booleans."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from exc
+
+
 ###### Legacy GSA (ucm/sparse/gsa) shared defaults.
 # Restored to their pre-GSA-v2 values: the old gsa chain
 # (ucm/sparse/gsa/prefetch/prefetch_engine.py) still imports these.
@@ -53,8 +64,14 @@ INDEXER_OFFLOAD_BLOCKS = INDEXER_OFFLOAD_TOKENS // DEFAULT_BLOCK_SIZE
 INDEXER_PREFETCH_TOKENS = 32768
 
 ###### GSA offload params
-GSA_SPARSE_LEN = _env_bool("UCM_GSA_SPARSE_LEN", 8192)
-SPA_TOKENS_LEN = _env_bool("UCM_GSA_SFA_LEN", 5120)
+GSA_SPARSE_LEN = _env_int("UCM_GSA_SPARSE_LEN", 8192)
+SPA_TOKENS_LEN = _env_int("UCM_GSA_SFA_LEN", 5120)
+if GSA_SPARSE_LEN <= 0 or not 0 < SPA_TOKENS_LEN <= GSA_SPARSE_LEN:
+    raise ValueError(
+        "UCM_GSA_SPARSE_LEN must be positive and UCM_GSA_SFA_LEN must be "
+        "in the range [1, UCM_GSA_SPARSE_LEN], got "
+        f"{GSA_SPARSE_LEN} and {SPA_TOKENS_LEN}"
+    )
 REMAIN_TOKENS = GSA_SPARSE_LEN - SPA_TOKENS_LEN
 PREFETCH_SPACE = 0
 WARMUP_TOPK_LEN = 16
