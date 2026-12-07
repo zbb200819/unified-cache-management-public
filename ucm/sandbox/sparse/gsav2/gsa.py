@@ -559,12 +559,31 @@ class GSAV2(UcmSparseBase):
             if vllm_config.additional_config is not None
             else {}
         )
-        self.enable_sparse_li_c8 = bool(
-            additional_config.get("enable_sparse_li_c8", False)
-        )
-        self.enable_sparse_sfa_c8 = bool(
-            additional_config.get("enable_sparse_sfa_c8", False)
-        )
+
+        if "enable_sparse_li_c8" in additional_config:
+            self.enable_sparse_li_c8 = bool(
+                additional_config.get("enable_sparse_li_c8", False)
+            )
+        else:
+            _indexer_kv_dtype = getattr(
+                getattr(vllm_config, "attention_config", None),
+                "indexer_kv_dtype",
+                "auto",
+            )
+            self.enable_sparse_li_c8 = _indexer_kv_dtype in ("fp8", "int8")
+
+        if "enable_sparse_sfa_c8" in additional_config:
+            self.enable_sparse_sfa_c8 = bool(
+                additional_config.get("enable_sparse_sfa_c8", False)
+            )
+        else:
+            _cache_dtype = getattr(
+                getattr(vllm_config, "cache_config", None),
+                "cache_dtype",
+                None,
+            )
+            self.enable_sparse_sfa_c8 = _cache_dtype in ("fp8", "int8")
+
         is_a5 = get_ascend_device_type() == AscendDeviceType.A5
         if not self.enable_sparse_sfa_c8:
             self.dtype = vllm_config.model_config.dtype
