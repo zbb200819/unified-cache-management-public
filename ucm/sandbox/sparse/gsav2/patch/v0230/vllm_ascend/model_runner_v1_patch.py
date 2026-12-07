@@ -391,6 +391,54 @@ def __init__(self, vllm_config: VllmConfig, device: torch.device):
             dtype=self.dtype,
         )
 
+    self.gsa_count_copy_stream = (
+        torch.npu.Stream(device=self.device)
+        if self.use_async_scheduling
+        else None
+    )
+    self._gsa_pending_finish = None
+
+
+def _submit_gsa_accepted_count(self, accepted_counts):
+    assert self.gsa_count_copy_stream is not None
+    assert (
+        self._gsa_pending_finish is None
+    ), "Previous GSA finished task has not been consumed"
+    counts_cpu = torch.empty(
+        accepted_counts.shape,
+        dtype=accepted_counts.dtype,
+        device="cpu",
+        pin_memory=True,
+    )
+    counts_ready = torch.npu.Event()
+    copy_done = torch.npu.Event()
+    producer_stream = torch.npu.current_stream(device=self.device)
+    counts_ready.record(producer_stream)
+    with torch.npu.stream(self.gsa_count_copy_stream):
+        self.gsa_count_copy_stream.wait_event(counts_ready)
+        counts_cpu.copy_(accepted_counts, non_blocking=True)
+        copy_done.record()
+    self._gsa_pending_finish = (
+        accepted_counts,
+        counts_cpu,
+        counts_ready,
+        copy_done,
+    )
+
+
+def _finish_pending_gsa(self, block=True):
+    pending = self._gsa_pending_finish
+    if pending is None:
+        return True
+    accepted_counts, counts_cpu, counts_ready, copy_done = pending
+    if not block and not copy_done.query():
+        return False
+    copy_done.synchronize()
+    rec_result = counts_cpu.tolist()
+    self.maybe_execute_ucm_sparse_finished(rec_result=rec_result)
+    self._gsa_pending_finish = None
+    return True
+
 
 def _set_up_drafter(self):
     # Set up speculative decoding.
@@ -446,7 +494,8 @@ def _prepare_inputs(
     ]
     """
     from ucm.sparse.base import INVALID_SLOT
-    from ucm.sparse.state import has_ucm_sparse
+    from ucm.sparse.state import get_ucm_sparse, has_ucm_sparse
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
     assert total_num_scheduled_tokens > 0
@@ -901,6 +950,40 @@ def _prepare_inputs(
     if self._needs_seq_lens_cpu_sync and async_spec_decode_active:
         self._correct_optimistic_seq_lens_cpu(num_reqs)
 
+    if (
+        self.use_async_scheduling
+        and IS_OPEN_GSA
+        and has_ucm_sparse()
+        and self.pcp_size == 1
+    ):
+        from ucm.sparse.utils import GSA_SPARSE_LEN
+
+        ucm_sparse = get_ucm_sparse()
+        sparsed_offset_np = np.zeros(num_reqs, dtype=np.int64)
+        for req_id, req_index in self.input_batch.req_id_to_index.items():
+            if scheduler_output.req_sparsed_slots[req_id] == INVALID_SLOT:
+                continue
+            prompt_boundary = int(self.input_batch.num_prompt_tokens[req_index])
+            prompt_boundary += ucm_sparse.preempt_req_output_tokens.get(req_id, 0)
+            sparsed_offset_np[req_index] = prompt_boundary - GSA_SPARSE_LEN
+        sparse_offsets = torch.as_tensor(
+            sparsed_offset_np,
+            dtype=self.positions.dtype,
+            device=self.device,
+        )
+        self.sparse_positions[:total_num_scheduled_tokens].copy_(
+            self.positions[:total_num_scheduled_tokens]
+            - sparse_offsets[req_indices_gpu]
+        )
+        actual_sparse_seq_lens = (
+            self.num_computed_tokens[:num_reqs]
+            + num_scheduled_tokens_gpu
+            - sparse_offsets
+        )
+        self.seq_lens[:num_reqs].copy_(actual_sparse_seq_lens.to(self.seq_lens.dtype))
+        self.optimistic_seq_lens_cpu[:num_reqs].copy_(
+            self.seq_lens[:num_reqs].cpu()
+        )
     # For non-PCP, compute slot_mapping on GPU. PCP slot_mapping was
     # already computed on GPU before PCP split the positions.
     if self.pcp_size <= 1:
@@ -1146,6 +1229,9 @@ def execute_model(
                         and req_state.prev_num_draft_len
                     ):
                         req_state.prev_num_draft_len = 0
+
+            if self.use_async_scheduling:
+                self._finish_pending_gsa(block=True)
 
             # Update persistent batch states.
             deferred_state_corrections_fn = self._update_states(scheduler_output)
@@ -1676,11 +1762,12 @@ def sample_tokens(
             self.maybe_execute_ucm_sparse_finished()
         else:
             valid_counts = (sampler_output.sampled_token_ids != -1).sum(dim=1)
-            if has_ucm_sparse() and self.vllm_config.speculative_config:
+            accepted_counts = valid_counts - 1
+            if self.use_async_scheduling:
+                self._submit_gsa_accepted_count(accepted_counts)
+            else:
                 self.maybe_execute_ucm_sparse_finished(
-                    rec_result=torch.where(
-                        valid_counts > 0, valid_counts - 1, torch.tensor(-1)
-                    ).tolist()
+                    rec_result=accepted_counts.tolist()
                 )
 
     model_runner_output = ModelRunnerOutput(
@@ -2208,8 +2295,23 @@ def maybe_execute_ucm_sparse_begin(
         if callable(uc_setup_model):
             uc_setup_model(self.model)
     ucm_sparse = get_ucm_sparse()
+    actual_computed_tokens_by_req = None
+    if self.use_async_scheduling:
+        num_reqs = self.input_batch.num_reqs
+        actual_computed_tokens = self.num_computed_tokens[:num_reqs].cpu().tolist()
+        actual_computed_tokens_by_req = {
+            req_id: int(
+                actual_computed_tokens[self.input_batch.req_id_to_index[req_id]]
+            )
+            for req_id in scheduler_output.num_scheduled_tokens
+        }
+
     ucm_sparse.build_sparse_meta(
-        scheduler_output, self.requests, self.input_batch, attn_metadata
+        scheduler_output,
+        self.requests,
+        self.input_batch,
+        attn_metadata,
+        actual_computed_tokens_by_req=actual_computed_tokens_by_req,
     )
     ucm_sparse.execute_begin(scheduler_output, attn_metadata)
 
@@ -2255,6 +2357,22 @@ def _patch(mod):
         _patched.__kwdefaults__ = __init__.__kwdefaults__
         patch_or_inject(mod.NPUModelRunner, "__init__", _patched)
         logger.info("UCM GSA NPUModelRunner.__init__ patch applied")
+
+    for _name, _func in (
+        ("_submit_gsa_accepted_count", _submit_gsa_accepted_count),
+        ("_finish_pending_gsa", _finish_pending_gsa),
+    ):
+        _patched = FunctionType(
+            _func.__code__,
+            vars(mod),
+            name=_func.__name__,
+            argdefs=_func.__defaults__,
+            closure=_func.__closure__,
+        )
+        _patched.__annotations__ = _func.__annotations__
+        _patched.__kwdefaults__ = _func.__kwdefaults__
+        patch_or_inject(mod.NPUModelRunner, _name, _patched)
+        logger.info(f"UCM GSA NPUModelRunner.{_name} injected")
 
     if hasattr(mod.NPUModelRunner, "_set_up_drafter"):
         _patched = FunctionType(

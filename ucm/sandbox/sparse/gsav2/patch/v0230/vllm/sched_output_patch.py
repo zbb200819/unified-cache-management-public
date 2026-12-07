@@ -22,12 +22,14 @@ def _make_patched_init(orig_init):
         gsa_is_prefetch_token = kwargs.pop("gsa_is_prefetch_token", None)
         req_indexer_slots = kwargs.pop("req_indexer_slots", None)
         req_block_hashes = kwargs.pop("req_block_hashes", None)
+        gsa_prefill_barrier = kwargs.pop("gsa_prefill_barrier", None)
         orig_init(self, *args, **kwargs)
         self.req_sparsed_slots = req_sparsed_slots
         self.gsa_collect_meta = gsa_collect_meta
         self.gsa_is_prefetch_token = gsa_is_prefetch_token
         self.req_indexer_slots = req_indexer_slots
         self.req_block_hashes = req_block_hashes
+        self.gsa_prefill_barrier = gsa_prefill_barrier
 
     return patched_init
 

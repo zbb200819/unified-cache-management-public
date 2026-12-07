@@ -637,6 +637,21 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
                     drop_stale_output=self.requires_kv_delivery,
                 )
                 preempted_reqs.append(preempted_req)
+                from ucm.sparse.utils import IS_OPEN_GSA, SEG_PREFILL_THRESHOLD
+                if (
+                    IS_OPEN_GSA
+                    and preempted_req.num_prompt_tokens > SEG_PREFILL_THRESHOLD
+                ):
+                    if (
+                        preempted_req.cache_salt is not None
+                        or preempted_req.cache_salt == ""
+                    ):
+                        preempted_req.cache_salt = ""
+                        preempted_req.block_hashes = []
+                        preempted_req.gsa_sparse_initialized = False
+                        logger.info(
+                            f"preempt req {preempted_req.request_id} has been cleared"
+                        )
                 if preempted_req == request:
                     # No more request to preempt. Cannot schedule this request.
                     break
@@ -1284,6 +1299,23 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
         ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
     )
+
+    scheduler_output.gsa_prefill_barrier = False
+    from ucm.sparse.utils import IS_OPEN_GSA, SEG_PREFILL_THRESHOLD
+    if IS_OPEN_GSA and self.scheduler_config.async_scheduling:
+        ucm_sparse = get_ucm_sparse()
+        for req_id, scheduled in scheduler_output.num_scheduled_tokens.items():
+            request = self.requests[req_id]
+            offset = ucm_sparse.preempt_req_output_tokens.get(req_id, 0)
+            prefill_end = request.num_prompt_tokens + offset
+            if (
+                request.num_prompt_tokens > SEG_PREFILL_THRESHOLD
+                and not getattr(request, "gsa_sparse_initialized", False)
+                and request.num_computed_tokens < prefill_end
+                and request.num_computed_tokens + scheduled >= prefill_end
+            ):
+                scheduler_output.gsa_prefill_barrier = True
+                break
 
     # NOTE(Kuntai): this function is designed for multiple purposes:
     # 1. Plan the KV cache store

@@ -1627,11 +1627,23 @@ class GSAV2(UcmSparseBase):
         if list(meta.get("order", [])) != list(self.req_ids_bs):
             return False
         expect = []
+        expect_len = []
         for req_id in self.req_ids_bs:
             req_meta = self.gsa_metadata.gsa_stats[req_id]
             if req_meta.is_gsa() and req_meta.is_gsa_init:
                 expect.append(req_id)
-        return expect == list(meta.get("use_req_ids", []))
+                expect_len.append(req_meta.get_spase_len())
+        if expect != list(meta.get("use_req_ids", [])):
+            return False
+        if list(meta.get("query_locals", [])) != list(
+            self.model_input["query_locals"]
+        ):
+            return False
+        if expect_len != list(meta.get("seq_lens", [])):
+            return False
+        if bool(self.is_prefetch_token) != bool(meta.get("prefetch_topk", [])):
+            return False
+        return True
 
     def _apply_sched_collect_meta(self, meta) -> tuple[int, float, float]:
         self.warmup_topk = [list(w) for w in meta["warmup_topk"]]
@@ -2189,12 +2201,12 @@ class GSAV2(UcmSparseBase):
                 self.log.info(f"[GSA Time] last chunk time {time_total}")
         req_in_batch = req_meta.index_in_batch
         req_ids[req_in_batch] = req_id
-        block_len = self._calc_new_block_len(req_meta)
+        block_len = max(0, self._calc_new_block_len(req_meta))
         add_blocks[req_in_batch] = []
         new_blocks_len[req_in_batch] = 0
         indexer_add_blocks[req_in_batch] = []
         indexer_new_blocks_len[req_in_batch] = 0
-        if block_len != 0:
+        if block_len > 0:
             self._alloc_new_blocks(
                 req_meta,
                 req_in_batch,
@@ -3005,7 +3017,12 @@ class GSAV2(UcmSparseBase):
             )
 
     def build_sparse_meta(
-        self, scheduler_output: SchedulerOutput, requests, input_batch, attn_metadata
+        self,
+        scheduler_output: SchedulerOutput,
+        requests,
+        input_batch,
+        attn_metadata,
+        actual_computed_tokens_by_req=None,
     ) -> None:
         if not IS_OPEN_GSA or not self.is_decode_node:
             return
@@ -3016,9 +3033,34 @@ class GSAV2(UcmSparseBase):
                     f"{(time.perf_counter() - self.step_cost) * 1_000_000}\n"
                 )
             self.step_cost = time.perf_counter()
+
+        if actual_computed_tokens_by_req is not None:
+            cache_reqs = scheduler_output.scheduled_cached_reqs
+            for req_id in cache_reqs.resumed_req_ids:
+                if req_id not in self.preempt_req_output_tokens:
+                    continue
+                old_offset = self.preempt_req_output_tokens[req_id]
+                resume_offset = len(requests[req_id].output_token_ids)
+                self.preempt_req_output_tokens[req_id] = resume_offset
+                if self.rank == 0:
+                    self.log.info(
+                        f"[GSA_RESUME_OFFSET] req={req_id} "
+                        f"old={old_offset} resume={resume_offset}"
+                    )
         self.gsa_metadata = self.build_gsa_metadata(
             scheduler_output, requests, input_batch
         )
+
+        if actual_computed_tokens_by_req is not None:
+            for req_id in scheduler_output.num_scheduled_tokens:
+                req_meta = self.gsa_metadata.gsa_stats[req_id]
+                actual_computed = int(actual_computed_tokens_by_req[req_id])
+                assert actual_computed >= 0
+                req_meta.num_computed_tokens = actual_computed
+                if actual_computed >= req_meta.num_prompt_tokens:
+                    req_meta.num_output_tokens = (
+                        actual_computed - req_meta.num_prompt_tokens + 1
+                    )
         req_ids = list(getattr(input_batch, "req_ids", []))
         self._rebuild_batch_indexes(req_ids)
         self._ensure_store_injected()
@@ -3309,9 +3351,15 @@ class GSAV2(UcmSparseBase):
         kv_cache_groups = kv_cache_manager.kv_cache_config.kv_cache_groups
 
         num_output_tokens = self._resolve_output_tokens(request)
-        if num_output_tokens == 1:
+
+        first_sparse = not getattr(request, "gsa_sparse_initialized", False)
+        if first_sparse:
+            assert num_output_tokens >= 1
+            assert request.num_output_placeholders == 0
             kv_cache_manager.free(request)
+            request.block_hashes = []
             request.cache_salt = "gsa" + uuid.uuid4().hex
+            request.gsa_sparse_initialized = True
 
         num_blocks_to_allocate = self._get_num_blocks_to_allocate(
             coordinator, request, num_slots_sparsed, kv_cache_groups
