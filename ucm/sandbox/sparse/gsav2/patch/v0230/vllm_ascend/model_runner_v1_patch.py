@@ -404,7 +404,7 @@ def _submit_gsa_accepted_counts(self, accepted_counts):
     assert (
         self._gsa_pending_finish is None
     ), "Previous GSA finished task has not been consumed"
-    buf = getattr(self, "_gsa_counts_buf", "None")
+    buf = getattr(self, "_gsa_counts_buf", None)
     if (
         buf is None
         or buf[0].shape != accepted_counts.shape
@@ -420,7 +420,7 @@ def _submit_gsa_accepted_counts(self, accepted_counts):
             torch.npu.Event(),
             torch.npu.Event(),
         )
-        self._gsa_count_buf = buf
+        self._gsa_counts_buf = buf
 
     counts_cpu, counts_ready, copy_done = buf
     producer_stream = torch.npu.current_stream(device=self.device)
@@ -1782,7 +1782,7 @@ def sample_tokens(
     if has_ucm_sparse() and self.vllm_config.speculative_config:
         if spec_decode_metadata is None:
             self.maybe_execute_ucm_sparse_finished()
-        elif _gsa_async_counts_submitted:
+        elif not _gsa_async_counts_submitted:
             valid_counts = (sampler_output.sampled_token_ids != -1).sum(dim=1)
             accepted_counts = valid_counts - 1
             self.maybe_execute_ucm_sparse_finished(
@@ -2319,27 +2319,28 @@ def maybe_execute_ucm_sparse_begin(
         num_reqs = self.input_batch.num_reqs
         import numpy as _np
         from vllm_ascend.spec_decode.utils import (
-            correct_optimistic_seq_lens_cpu as _correct_seq_lens
+            correct_optimistic_seq_lens_cpu as _correct_seq_lens,
         )
 
         _event = getattr(self, "valid_sampled_token_count_event", None)
         if _event is not None:
             _event.synchronize()
         _num_scheduled = self.num_scheduled_tokens.np[:num_reqs].astype(_np.int64)
-        _seq_len = (
+        _seqs_len = (
             self.input_batch.num_computed_tokens_cpu[:num_reqs].astype(_np.int64)
+            + _num_scheduled
         )
-        _valid_counts = getattr(self, "valid_sampled_token_count_cpu")
+        _valid_counts = getattr(self, "valid_sampled_token_count_cpu", None)
         if _valid_counts is not None:
             _correct_seq_lens(
-                _seq_len,
+                _seqs_len,
                 self.prev_positions.np,
                 self.prev_num_draft_tokens.np,
                 _valid_counts.numpy(),
                 num_reqs,
             )
 
-        actual_computed_tokens = (_seq_len - _num_scheduled).tolist()
+        actual_computed_tokens = (_seqs_len - _num_scheduled).tolist()
         actual_computed_tokens_by_req = {
             req_id: int(
                 actual_computed_tokens[self.input_batch.req_id_to_index[req_id]]
