@@ -1449,6 +1449,14 @@ class GSAV2(UcmSparseBase):
         if math.ceil(req_meta.get_seq_len() / self.block_size) == len(slots):
             if req_meta.num_computed_tokens != req_meta.slot_mapping_cal_len:
                 hit_num = math.ceil(req_meta.num_computed_tokens / self.block_size)
+                max_hit = min(len(req_meta.blocks), len(slots))
+                if hit_num > max_hit:
+                    self.log.warning(
+                        f"[PREFILL] clamp hit_num req={req_id} "
+                        f"hit_num={hit_num} nblocks={len(req_meta.blocks)} "
+                        f"nslots={len(slots)} nct={req_meta.num_computed_tokens}"
+                    )
+                    hit_num = max_hit
                 self.indexer_pc_hit_num[index_in_batch] = hit_num
                 self.indexer_pc_hit_index.np[0][index_in_batch][:hit_num] = (
                     req_meta.blocks[:hit_num]
@@ -1646,21 +1654,21 @@ class GSAV2(UcmSparseBase):
         if list(meta.get("order", [])) != list(self.req_ids_bs):
             return False
         expect = []
-        expect_len = []
+        expect_lens = []
         for req_id in self.req_ids_bs:
             req_meta = self.gsa_metadata.gsa_stats[req_id]
             if req_meta.is_gsa() and req_meta.is_gsa_init:
                 expect.append(req_id)
-                expect_len.append(req_meta.get_spase_len())
+                expect_lens.append(req_meta.get_spase_len())
         if expect != list(meta.get("use_req_ids", [])):
             return False
         if list(meta.get("query_locals", [])) != list(
             self.model_input["query_locals"]
         ):
             return False
-        if expect_len != list(meta.get("seq_lens", [])):
+        if expect_lens != list(meta.get("seq_lens", [])):
             return False
-        if bool(self.is_prefetch_token) != bool(meta.get("prefetch_topk", [])):
+        if bool(self.is_prefetch_token) != bool(meta.get("prefetch_topk")):
             return False
         return True
 
@@ -3054,8 +3062,8 @@ class GSAV2(UcmSparseBase):
             self.step_cost = time.perf_counter()
 
         if actual_computed_tokens_by_req is not None:
-            cache_reqs = scheduler_output.scheduled_cached_reqs
-            for req_id in cache_reqs.resumed_req_ids:
+            cached_reqs = scheduler_output.scheduled_cached_reqs
+            for req_id in cached_reqs.resumed_req_ids:
                 if req_id not in self.preempt_req_output_tokens:
                     continue
                 old_offset = self.preempt_req_output_tokens[req_id]

@@ -442,31 +442,31 @@ def _prepare_inputs(
         self.use_async_scheduling
         and IS_OPEN_GSA
         and has_ucm_sparse()
-        and self.dcp_size == 1
+        and not self.use_dcp
     ):
         from ucm.sparse.utils import GSA_SPARSE_LEN
 
         ucm_sparse = get_ucm_sparse()
-        sparsed_offset_np = np.zeros(num_reqs, dtype=np.int64)
+        sparse_offsets_np = np.zeros(num_reqs, dtype=np.int64)
         for req_id, req_index in self.input_batch.req_id_to_index.items():
             if scheduler_output.req_sparsed_slots[req_id] == INVALID_SLOT:
                 continue
             prompt_boundary = int(self.input_batch.num_prompt_tokens[req_index])
             prompt_boundary += ucm_sparse.preempt_req_output_tokens.get(req_id, 0)
-            sparsed_offset_np[req_index] = prompt_boundary - GSA_SPARSE_LEN
-        sparse_offsets = torch.as_tensor(
-            sparsed_offset_np,
+            sparse_offsets_np[req_index] = prompt_boundary - GSA_SPARSE_LEN
+        sparse_offsets_gpu = torch.as_tensor(
+            sparse_offsets_np,
             dtype=self.positions.dtype,
             device=self.device,
         )
         self.sparse_positions[:total_num_scheduled_tokens].copy_(
             self.positions[:total_num_scheduled_tokens]
-            - sparse_offsets[req_indices_gpu]
+            - sparse_offsets_gpu[req_indices_gpu]
         )
         actual_sparse_seq_lens = (
             self.num_computed_tokens[:num_reqs]
             + num_scheduled_tokens_gpu
-            - sparse_offsets
+            - sparse_offsets_gpu
         )
         self.seq_lens[:num_reqs].copy_(actual_sparse_seq_lens.to(self.seq_lens.dtype))
         self.optimistic_seq_lens_cpu[:num_reqs].copy_(
@@ -1194,7 +1194,7 @@ def sample_tokens(
             valid_counts = (sampler_output.sampled_token_ids != -1).sum(dim=1)
             accepted_counts = valid_counts - 1
             if self.use_async_scheduling:
-                self._submit_gsa_accepted_count(accepted_counts)
+                self._submit_gsa_accepted_counts(accepted_counts)
             else:
                 self.maybe_execute_ucm_sparse_finished(
                     rec_result=accepted_counts.tolist()
@@ -1855,7 +1855,7 @@ def ucm_sparse_request_finished_in_worker(self, request_id: str | int):
     ucm_sparse.request_finished_in_worker(request_id)
 
 
-def _submit_gsa_accepted_count(self, accepted_counts):
+def _submit_gsa_accepted_counts(self, accepted_counts):
     stream = getattr(self, "gsa_count_copy_stream", None)
     if stream is None:
         stream = torch.npu.Stream(device=self.device)
@@ -1873,8 +1873,8 @@ def _submit_gsa_accepted_count(self, accepted_counts):
     copy_done = torch.npu.Event()
     producer_stream = torch.npu.current_stream(device=self.device)
     counts_ready.record(producer_stream)
-    with torch.npu.stream(self.gsa_count_copy_stream):
-        self.gsa_count_copy_stream.wait_event(counts_ready)
+    with torch.npu.stream(stream):
+        stream.wait_event(counts_ready)
         counts_cpu.copy_(accepted_counts, non_blocking=True)
         copy_done.record()
     self._gsa_pending_finish = (
@@ -1889,7 +1889,7 @@ def _finish_pending_gsa(self, block=True):
     pending = getattr(self, "_gsa_pending_finish", None)
     if pending is None:
         return True
-    accepted_counts, counts_cpu, counts_ready, copy_done = pending
+    counts_npu, counts_cpu, counts_ready, copy_done = pending
     if not block and not copy_done.query():
         return False
     copy_done.synchronize()
@@ -1940,7 +1940,7 @@ def _patch(mod):
         ("maybe_execute_ucm_sparse_warmup", maybe_execute_ucm_sparse_warmup),
         ("maybe_execute_ucm_sparse_finished", maybe_execute_ucm_sparse_finished),
         ("ucm_sparse_request_finished_in_worker", ucm_sparse_request_finished_in_worker),
-        ("_submit_gsa_accepted_count", _submit_gsa_accepted_count),
+        ("_submit_gsa_accepted_counts", _submit_gsa_accepted_counts),
         ("_finish_pending_gsa", _finish_pending_gsa),
     ):
         if name not in vars(target):
