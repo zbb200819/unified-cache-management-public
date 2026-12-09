@@ -446,6 +446,13 @@ class TestGSAConstruction:
         assert isinstance(g.prefetch_status_sm, fakes.FakeSharedTensorVersion)
         assert isinstance(g.ucm_prefetch_engine, fakes.FakeUCMPrefetch)
         assert isinstance(g.prefetch_engine.prefetch_engine_c, fakes.FakeEngineC)
+        status = np.frombuffer(g.prefetch_status_sm.shm.buf, dtype=np.uint64)
+        assert status[: g.tp_size].tolist() == [1] * g.tp_size
+        bind_calls = g.prefetch_engine.prefetch_engine_c.called(
+            "set_prefetch_status_shm"
+        )
+        assert len(bind_calls) == 1
+        assert bind_calls[0][1][1:] == (g.rank, g.tp_size)
         assert g.gsa_swap_topk_bs == g.gsa_swap_topk.cpu.shape[1]
         assert g.gsa_prefill_query.tolist() == [1, 2, 3, 4]
         assert not hasattr(g, "block_table_sm")  # IS_INDEXER_OFFLOAD=False
@@ -1162,6 +1169,19 @@ class TestModelInputPipeline:
         g._update_prefetch_status_all()
         assert g.is_prefetch_token is False
 
+    def test_update_prefetch_status_gsa_index_busy(self, gsa_worker):
+        g = gsa_worker
+        g.need_prefetch_index = []
+        g.gsa_index = [0]
+        g.prefetch_engine.prefetch_engine_c.prefetch_status = [True]
+        g.prefetch_status_sm.version_same = False
+        g._update_prefetch_status_all()
+        sm = g.prefetch_status_sm
+        step_time = g.prefetch_engine.step_time
+        assert sm.status_calls == [(False, step_time)]
+        assert sm.version_calls == [step_time]
+        assert g.is_prefetch_token is False
+
     def test_update_prefetch_status_both_empty_noop(self, gsa_worker):
         g = gsa_worker
         g.need_prefetch_index = []
@@ -1602,11 +1622,11 @@ class TestBuildMetaAndExecute:
         g.execute_begin(so, {"a": attn})
         assert g.req_ids_bs == ["r1"]
         assert stat.is_gsa_init is True
-        # last_chunk_init 对每层调用一次 set_tokens_map
-        assert (
-            len(g.prefetch_engine.prefetch_engine_c.called("set_tokens_map"))
-            == g.layer_num
-        )
+        # last_chunk_init 批量准备每层映射，最后统一 flush 一次
+        engine = g.prefetch_engine.prefetch_engine_c
+        assert len(engine.called("prepare_tokens_map")) == g.layer_num
+        assert len(engine.called("flush_tokens_map")) == 1
+        assert not engine.called("set_tokens_map")
         # block_len = ceil(201/128) - 0 = 2 → rank0 分配 indexer slots
         assert len(stat.indexer_slab_host_slot) == 2
         assert g.num_padding_reqs == 1
@@ -1649,6 +1669,26 @@ class TestBuildMetaAndExecute:
         self._call_process(g, "r1")
         assert stat.add_blocks_len == 0
         assert g.indexer_cpu_shared_pool.get_free_num() == before
+
+    def test_alloc_new_blocks_uses_scheduler_slots(self, gsa_worker):
+        g = gsa_worker
+        stat = self._prepare(g)
+        add_blocks, new_len = [[]], [0]
+        indexer_add, indexer_len = [[]], [0]
+        g._alloc_new_blocks(
+            stat,
+            0,
+            2,
+            add_blocks,
+            new_len,
+            indexer_add,
+            indexer_len,
+            {"r1": [7, 8]},
+        )
+        assert stat.indexer_slab_host_slot == [7, 8]
+        assert indexer_add == [[7, 8]]
+        assert {7, 8}.issubset(g.indexer_cpu_shared_pool.allocated)
+        assert indexer_len == [2]
 
     def test_sync_block_tables_rank0_non_offload(self, gsa_worker):
         g = gsa_worker
@@ -2466,6 +2506,34 @@ class TestSchedulerSide:
         monkeypatch.setattr(gsa_mod, "IS_OPEN_GSA", False)
         gsa_worker.build_sparse_meta(fakes.FakeSchedulerOutput(), {}, None, {})
 
+    def test_allocate_indexer_slots_uses_scheduler_pool(self, make_gsa):
+        g = make_gsa(role=UcmSparseRole.SCHEDULER)
+        g.gsa_stats["r1"] = SimpleNamespace(
+            num_computed_tokens=0, num_scheduled_tokens=129
+        )
+        slots = g.allocate_indexer_slots(fakes.FakeSchedulerOutput(), {})
+        assert len(slots["r1"]) == 2
+        assert g._sched_indexer_slots["r1"] == slots["r1"]
+        assert all(
+            slot in g.indexer_cpu_shared_pool.allocated for slot in slots["r1"]
+        )
+
+    def test_collect_block_hashes_reuses_new_and_resumed_requests(self, make_gsa):
+        g = make_gsa(role=UcmSparseRole.SCHEDULER)
+        scheduler_output = fakes.FakeSchedulerOutput(
+            new_reqs=[SimpleNamespace(req_id="new")], resumed_req_ids=["resumed"]
+        )
+        connector = SimpleNamespace(
+            requests_meta={
+                "new": SimpleNamespace(ucm_block_ids=[b"n" * 16]),
+                "resumed": SimpleNamespace(ucm_block_ids=[b"r" * 16]),
+            }
+        )
+        assert g.collect_block_hashes(scheduler_output, {}, connector) == {
+            "new": [b"n" * 16],
+            "resumed": [b"r" * 16],
+        }
+
     def test_sync_scheduler_stats_enforces_fixed_q(self, make_gsa, monkeypatch):
         monkeypatch.setattr(gsa_mod, "SEG_PREFILL_THRESHOLD", 64)
         g = make_gsa(speculative=fakes.FakeSpeculativeConfig(2))
@@ -2504,7 +2572,7 @@ class TestSchedulerSide:
             num_scheduled_tokens={"r1": 3}
         )
 
-        meta = g.build_gsa_collect_meta(scheduler_output, {"r1": object()}, True)
+        meta = g.build_gsa_collect_meta(scheduler_output, {"r1": object()})
 
         assert meta["prefetch_topk"] == [[[0, 1, 2], "r1"]]
         assert meta["swap_pairs"] == [[0, 3]]

@@ -103,12 +103,11 @@ def _make_gsa_aware_schedule(orig_schedule):
                 out.req_indexer_slots = ucm.allocate_indexer_slots(
                     out, self.requests
                 )
-                out.gsa_is_prefetch_token = ucm.get_is_prefetch_token(out)
                 out.req_block_hashes = ucm.collect_block_hashes(
                     out, self.requests, self.connector
                 )
                 out.gsa_collect_meta = ucm.build_gsa_collect_meta(
-                    out, self.requests, out.gsa_is_prefetch_token
+                    out, self.requests
                 )
                 out._gsa_sched_done = True
         return out

@@ -270,7 +270,10 @@ class TestExecuteBegin:
         )
         assert stat.is_gsa_init is True
         assert stat.last_step == 0
-        assert g.prefetch_engine.prefetch_engine_c.calls_of("set_tokens_map")
+        engine = g.prefetch_engine.prefetch_engine_c
+        assert len(engine.calls_of("prepare_tokens_map")) == g.layer_num
+        assert len(engine.calls_of("flush_tokens_map")) == 1
+        assert not engine.calls_of("set_tokens_map")
 
 
 class TestSyncBlockTables:

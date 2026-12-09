@@ -334,14 +334,21 @@ class FakeSharedBlockTable:
 
 
 class FakeSharedTensorVersion:
-    def __init__(self, name, rank=0, tp_size=16, is_create_version=False):
+    def __init__(
+        self, name, rank=0, tp_size=16, is_create_version=False, timeout=5
+    ):
         self.name = name
         self.rank = rank
         self.tp_size = tp_size
         self.is_creator = is_create_version
+        self.shm = SimpleNamespace(buf=bytearray(8 * (4 * tp_size + 2)))
+        self.all_ranks_done_result = True
         self.status_calls = []
         self.version_calls = []
         self.version_same = True
+
+    def all_ranks_done(self):
+        return self.all_ranks_done_result
 
     def update_prefetch_status(self, is_done, version):
         self.status_calls.append((is_done, version))
