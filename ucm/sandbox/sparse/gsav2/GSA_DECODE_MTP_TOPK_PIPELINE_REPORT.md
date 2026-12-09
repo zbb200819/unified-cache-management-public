@@ -521,7 +521,7 @@ long-b.use_tokens[0]=next_B0，long-b.use_tokens[1]=next_B1
 | C++ 初始仅检查 scatter 次数和常量 staging | 无法发现 HBM 地址、K/V、req/layer 错位 | 已启用 `realScatter`，检查逐层 HBM 内容和精确 load index |
 | non-UCM 测试源只分配一层 | 生产按 `[layer][block]...` 加层偏移，layer 1 会越界读 | 已修正为完整多层 slab，K/V 分别计算字节偏移 |
 | 各 req/layer 输出完全相同，后续预期又引用实际输出 | pre-swap 用错请求或层也可能通过 | 每路加入不同 resident hit，独立构造完整 32 项 expected |
-| `FakeSharedTensorVersion` 与默认异步状态不兼容 | 测试初始化或状态读取失败 | 定向测试使用 `UCM_GSA_ASYNC_PREFETCH_STATUS=0` |
+| `FakeSharedTensorVersion` 缺少异步状态共享内存接口 | 测试初始化或状态读取失败 | 已补齐共享内存 buffer、状态写入和版本聚合接口，定向测试覆盖 worker 默认实时聚合路径 |
 | `DeviceInfo` stub 缺失 | UT 收集阶段失败 | 已在 `ut/conftest.py` 补齐 |
 | 本机缺少 CMake/C++20 | 新增 C++ MST 无法编译运行 | 属于验证环境限制，未宣称 C++ 测试通过 |
 
@@ -596,6 +596,16 @@ GSA_SPARSE_LEN > 0
 
 默认值 8192/5120 保持不变。测试覆盖默认解析、自定义整数及非法值；真实 NPU 下不同窗口大小的端到端效果仍需单独验证。
 
+#### P0：prefetch 完成状态统一由 worker 实时聚合
+
+**状态：已删除 scheduler 侧完成状态快照与决策链路。**
+
+async scheduling 下，scheduler 可能在当前 worker 尚未提交或启动新任务时读到上一轮的共享 `done=1`。若该过期快照直接控制下一步，可能重复交换双缓冲、改写 topk 映射或提前提交下一任务。
+
+现在只有 worker 在 `execute_begin()` 中决定本轮是否消费预取结果：`need_prefetch_index` 的既有 idle 等待保持不变；`gsa_index` 路径由每个 rank 实时读取本地 running 状态，写入本 rank 的完成状态和当前版本，再通过共享版本聚合得到全 TP 一致结果。v0.23/v0.30 的普通及 balance scheduler 不再生成该状态，v0.23/v0.30/v0.32 的 `SchedulerOutput` 也不再传递该状态；未引入额外任务计数或 lease 协议。
+
+回归测试覆盖本地 busy 时写入未完成状态、worker 得到未完成聚合结果，以及共享内存中任一 rank 未完成时全局结果保持未完成。
+
 #### P1：异步失败仍发布“完成”，下游无法区分成功和失败
 
 位置：
@@ -643,7 +653,7 @@ mIsIndexerLoadRunning + mIndexerDoneCv
 
 这覆盖了原先 `TaskManager.ExecuteTask` 外层 catch 捕获异常、但 worker 正常尾部清理被跳过的问题。
 
-需要明确边界：若 `CallPrefetchProcess` 抛异常，控制流会跳过 `MarkPrefetchStatus(1)`。guard 虽会清除本地 running，却不会伪造共享成功状态；共享状态可能保持 0，使 `all_ranks_done()` 一直为 False。因此还不能宣称“异常后流水线可继续运行”。应与上一节的 `ret!=0` 问题一起设计 `RUNNING/SUCCESS/FAILED`、输出清理、超时/降级及所有 rank 一致的失败协议，并增加真实 worker 异常注入测试。
+需要明确边界：若 `CallPrefetchProcess` 抛异常，控制流会跳过 `MarkPrefetchStatus(1)`。guard 虽会清除本地 running，却不会伪造共享成功状态；共享状态可能保持 0，使 worker 的全 TP 聚合完成状态一直为 False。因此还不能宣称“异常后流水线可继续运行”。应与上一节的 `ret!=0` 问题一起设计 `RUNNING/SUCCESS/FAILED`、输出清理、超时/降级及所有 rank 一致的失败协议，并增加真实 worker 异常注入测试。
 
 #### P2：indexer-offload 的 `rec_result=None` 回退索引可疑
 
@@ -716,7 +726,7 @@ swap_pairs.append([len(swap_tokens), len(swap_tokens) + self.num_spec_tokens])
 
 本新增 MST **不覆盖**异步 UCM miss、worker 失败返回、C++ 异常共享状态和动态 Q。
 
-本次 broader `test_gsa.py --no-cov -q --tb=line` 的完整结果为 **247 passed、10 failed**。失败集合与此前一致，包括既有 vLLM import、`get_dsa_input`/`get_model_input_all` 等接口失配、旧 `execute_begin` 预期及 scheduler allocate fixture 问题；本轮 23 项定向回归全部通过。`test_gsa_worker.py` 全量运行另有既有 `make_worker`/`set_gsa_const` fixture 缺失，因此不能宣称整个测试套件全绿。
+本次删除 scheduler 状态决策后的聚焦回归为 **7 passed**，覆盖 worker idle/busy、本地状态写入、版本聚合及 scheduler-collect 消费契约。完整 Python UT（`pytest -q --no-cov --tb=short`）为 **381 passed、12 failed**；12 项失败与既有基线一致，分别是 1 项 `kv_cache_dtype_str_to_dtype` stub 缺失、5 项旧 DSA/model-input 接口调用失配和 6 项 `FakeRequest.num_output_placeholders` 缺失，没有新增失败。11 个修改后 Python 文件均通过 AST 解析，`git diff --check`、`git diff --cached --check` 通过，已删除符号的全仓 grep 无残留。`test_gsa_worker.py` 按 `ut/pytest.ini` 的既有配置被排除，其独立运行仍有 `make_worker`/`set_gsa_const` fixture 缺失，因此不能宣称所有测试文件均可独立运行或全绿。
 
 ### 5. 建议处理顺序
 

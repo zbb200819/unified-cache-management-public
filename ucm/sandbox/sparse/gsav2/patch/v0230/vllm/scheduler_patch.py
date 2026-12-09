@@ -915,7 +915,7 @@ def schedule(self) -> SchedulerOutput:
             offset = ucm_sparse.preempt_req_output_tokens.get(req_id, 0)
             prefill_end = request.num_prompt_tokens + offset
             if (
-                request.num_prompt_tokens > SEG_PREFILL_THRESHOLD
+                prefill_end > SEG_PREFILL_THRESHOLD
                 and not getattr(request, "gsa_sparse_initialized", False)
                 and request.num_computed_tokens < prefill_end
                 and request.num_computed_tokens + scheduled >= prefill_end
