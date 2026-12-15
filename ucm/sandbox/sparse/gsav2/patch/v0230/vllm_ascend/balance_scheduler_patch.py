@@ -22,7 +22,7 @@ What this patch adds
 The one GSA hook that ``BalanceScheduler.schedule`` is missing is the per-step
 free-slot allocator reset:
 
-    if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+    if has_ucm_sparse() and IS_OPEN_GSA:
         get_ucm_sparse().update_scheduler_free_slot(0)
 
 In the base vLLM ``Scheduler.schedule`` (already patched by
@@ -82,16 +82,16 @@ def _make_gsa_aware_schedule(orig_schedule):
          (``update_scheduler_free_slot(0)``) at the top of every step.
       2. Delegates to the original balance ``schedule`` unchanged.
 
-    The reset is guarded by ``has_ucm_sparse() and PTOPK_PREFETCH_ENABLE`` to
+    The reset is guarded by ``has_ucm_sparse() and IS_OPEN_GSA`` to
     match the base vLLM ``Scheduler.schedule`` and the worker
     ``NPUModelRunner`` GSA execute path (both use the same guard).
     """
 
     def schedule(self, throttle_prefills: bool = False):
         from ucm.sparse.state import get_ucm_sparse, has_ucm_sparse
-        from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+        from ucm.sparse.utils import IS_OPEN_GSA
 
-        if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+        if has_ucm_sparse() and IS_OPEN_GSA:
             get_ucm_sparse().update_scheduler_free_slot(0)
         return orig_schedule(self, throttle_prefills)
 

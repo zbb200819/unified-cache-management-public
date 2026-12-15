@@ -510,12 +510,31 @@ class GSAV2(UcmSparseBase):
             if vllm_config.additional_config is not None
             else {}
         )
-        self.enable_sparse_li_c8 = bool(
-            additional_config.get("enable_sparse_li_c8", False)
-        )
-        self.enable_sparse_sfa_c8 = bool(
-            additional_config.get("enable_sparse_sfa_c8", False)
-        )
+
+        if "enable_sparse_li_c8" in additional_config:
+            self.enable_sparse_li_c8 = bool(
+                additional_config.get("enable_sparse_li_c8", False)
+            )
+        else:
+            _indexer_kv_dtype = getattr(
+                getattr(vllm_config, "attention_config", None),
+                "indexer_kv_dtype",
+                "auto",
+            )
+            self.enable_sparse_li_c8 = _indexer_kv_dtype in ("fp8", "int8")
+
+        if "enable_sparse_sfa_c8" in additional_config:
+            self.enable_sparse_sfa_c8 = bool(
+                additional_config.get("enable_sparse_sfa_c8", False)
+            )
+        else:
+            _cache_dtype = getattr(
+                getattr(vllm_config, "cache_config", None),
+                "cache_dtype",
+                None,
+            )
+            self.enable_sparse_sfa_c8 = _cache_dtype in ("fp8", "int8")
+
         is_a5 = get_ascend_device_type() == AscendDeviceType.A5
         if not self.enable_sparse_sfa_c8:
             self.dtype = vllm_config.model_config.dtype
@@ -1259,7 +1278,10 @@ class GSAV2(UcmSparseBase):
         slots = req_meta.indexer_slab_host_slot
         index_in_batch = req_meta.index_in_batch
         self.dsa_block_table.np[:, index_in_batch, : len(slots)] = slots
-        dsa_seq_len[index_in_batch] = req_meta.get_seq_len()
+        if req_meta.is_gsa() and not self.is_prefetch_token:
+            dsa_seq_len[index_in_batch] = 128
+        else:
+            dsa_seq_len[index_in_batch] = req_meta.get_seq_len()
         if IS_INDEXER_OFFLOAD and req_meta.is_indexer_init:
             dsa_seq_len[index_in_batch] = req_meta.get_indexer_sparse_len()
             if req_meta.add_blocks_len:
@@ -1333,6 +1355,14 @@ class GSAV2(UcmSparseBase):
         if math.ceil(req_meta.get_seq_len() / self.block_size) == len(slots):
             if req_meta.num_computed_tokens != req_meta.slot_mapping_cal_len:
                 hit_num = math.ceil(req_meta.num_computed_tokens / self.block_size)
+                max_hit = min(len(req_meta.blocks), len(slots))
+                if hit_num > max_hit:
+                    self.log.warning(
+                        f"[PREFILL] clamp hit_num req={req_id} "
+                        f"hit_num={hit_num} nblocks={len(req_meta.blocks)} "
+                        f"nslots={len(slots)} nct={req_meta.num_computed_tokens}"
+                    )
+                    hit_num = max_hit
                 self.indexer_pc_hit_num[index_in_batch] = hit_num
                 self.indexer_pc_hit_index.np[0][index_in_batch][:hit_num] = (
                     req_meta.blocks[:hit_num]
@@ -1426,7 +1456,7 @@ class GSAV2(UcmSparseBase):
         self.dsa_seq_len.copy_to_npu(-1)
         return len(all_slot_mapping)
 
-    def get_dsa_input(self):
+    def get_dsa_input(self, attn_metadata):
         if IS_PERFORMANCE_LOG:
             time_seq_len = 0
             time_slot_mapping = 0
@@ -1469,8 +1499,8 @@ class GSAV2(UcmSparseBase):
             self.log.info(
                 f"[GSA Time] get_dsa_input for rank {self.rank} time_copy_to_npu {time_copy_to_npu}"
             )
-
-        return result
+        for attn in attn_metadata.values():
+            attn.gsa_slot_len = result
 
     def _update_prefetch_status_all(self):
         if len(self.need_prefetch_index) > 0:
@@ -1713,7 +1743,6 @@ class GSAV2(UcmSparseBase):
     def _update_attn_gsa_lens(
         self,
         attn_metadata,
-        gsa_slot_len,
         gsa_prefetch_len,
         gsa_warmup_len,
         indexer_len,
@@ -1724,7 +1753,6 @@ class GSAV2(UcmSparseBase):
             attn.gsa_prefetch_len = gsa_prefetch_len
             attn.gsa_swap_len = gsa_swap_len
             attn.gsa_warmup_len = gsa_warmup_len
-            attn.gsa_slot_len = gsa_slot_len
             if IS_INDEXER_OFFLOAD:
                 attn.indexer_last_query_len = indexer_len
             attn.select_block_index = self.select_block_index.npu[:req_cnt]
@@ -1739,10 +1767,10 @@ class GSAV2(UcmSparseBase):
                 ]
         self.log.info(
             f"[GSA] gsa_prefetch_len {gsa_prefetch_len} gsa_swap_len {gsa_swap_len}"
-            f"gsa_warmup_len {gsa_warmup_len} attn.gsa_slot_len {gsa_slot_len}"
+            f"gsa_warmup_len {gsa_warmup_len}"
         )
 
-    def get_model_input_all(self, attn_metadata, gsa_slot_len):
+    def get_model_input_all(self, attn_metadata):
         if IS_PERFORMANCE_LOG:
             time_get_status = 0
             time_update_tokens = 0
@@ -1768,7 +1796,6 @@ class GSAV2(UcmSparseBase):
         )
         self._update_attn_gsa_lens(
             attn_metadata,
-            gsa_slot_len,
             gsa_prefetch_len,
             gsa_warmup_len,
             indexer_len,
@@ -1937,8 +1964,8 @@ class GSAV2(UcmSparseBase):
         attn = next(iter(attn_metadata.values()))
         self.num_padding_reqs = getattr(attn, "num_input_tokens", getattr(attn, "num_actual_tokens", 0))
         self._resolve_batch_dims(attn, req_ids)
-        gsa_slot_len = self.get_dsa_input()
-        self.get_model_input_all(attn_metadata, gsa_slot_len)
+        self.get_model_input_all(attn_metadata)
+        self.get_dsa_input(attn_metadata)
         if IS_PERFORMANCE_LOG:
             time_total = (time.perf_counter() - start_total) * 1_000_000
             self.log.info(f"[GSA Time] execute_begin time_total {time_total}")
@@ -1980,12 +2007,12 @@ class GSAV2(UcmSparseBase):
                 self.log.info(f"[GSA Time] last chunk time {time_total}")
         req_in_batch = req_meta.index_in_batch
         req_ids[req_in_batch] = req_id
-        block_len = self._calc_new_block_len(req_meta)
+        block_len = max(0, self._calc_new_block_len(req_meta))
         add_blocks[req_in_batch] = []
         new_blocks_len[req_in_batch] = 0
         indexer_add_blocks[req_in_batch] = []
         indexer_new_blocks_len[req_in_batch] = 0
-        if block_len != 0:
+        if block_len > 0:
             self._alloc_new_blocks(
                 req_meta,
                 req_in_batch,
@@ -2480,7 +2507,7 @@ class GSAV2(UcmSparseBase):
         if IS_PERFORMANCE_LOG:
             start = time.perf_counter()
         self._refresh_indexer_state(rec_result)
-        if self.rank == 0:
+        if IS_PERFORMANCE_LOG and self.rank == 0:
             elapsed = (time.perf_counter() - start) * 1_000_000
         if IS_PERFORMANCE_LOG:
             time_deal_indexer = (time.perf_counter() - start) * 1_000_000
@@ -2579,7 +2606,12 @@ class GSAV2(UcmSparseBase):
             )
 
     def build_sparse_meta(
-        self, scheduler_output: SchedulerOutput, requests, input_batch, attn_metadata
+        self,
+        scheduler_output: SchedulerOutput,
+        requests,
+        input_batch,
+        attn_metadata,
+        actual_computed_tokens_by_req=None,
     ) -> None:
         if not IS_OPEN_GSA or not self.is_decode_node:
             return
@@ -2590,9 +2622,34 @@ class GSAV2(UcmSparseBase):
                     f"{(time.perf_counter() - self.step_cost) * 1_000_000}\n"
                 )
             self.step_cost = time.perf_counter()
+
+        if actual_computed_tokens_by_req is not None:
+            cached_reqs = scheduler_output.scheduled_cached_reqs
+            for req_id in cached_reqs.resumed_req_ids:
+                if req_id not in self.preempt_req_output_tokens:
+                    continue
+                old_offset = self.preempt_req_output_tokens[req_id]
+                resume_offset = len(requests[req_id].output_token_ids)
+                self.preempt_req_output_tokens[req_id] = resume_offset
+                if self.rank == 0:
+                    self.log.info(
+                        f"[GSA_RESUME_OFFSET] req={req_id} "
+                        f"old={old_offset} resume={resume_offset}"
+                    )
         self.gsa_metadata = self.build_gsa_metadata(
             scheduler_output, requests, input_batch
         )
+
+        if actual_computed_tokens_by_req is not None:
+            for req_id in scheduler_output.num_scheduled_tokens:
+                req_meta = self.gsa_metadata.gsa_stats[req_id]
+                actual_computed = int(actual_computed_tokens_by_req[req_id])
+                assert actual_computed >= 0
+                req_meta.num_computed_tokens = actual_computed
+                if actual_computed >= req_meta.num_prompt_tokens:
+                    req_meta.num_output_tokens = (
+                        actual_computed - req_meta.num_prompt_tokens + 1
+                    )
         req_ids = list(getattr(input_batch, "req_ids", []))
         self._rebuild_batch_indexes(req_ids)
         self._ensure_store_injected()
@@ -2686,10 +2743,10 @@ class GSAV2(UcmSparseBase):
         if (
             IS_INDEXER_OFFLOAD
             and len(request.prompt_token_ids) > SEG_PREFILL_THRESHOLD
-            and (free_k_num - num_blocks_to_allocate_total) < 20
+            and (free_k_num - num_blocks_to_allocate_total) < 1024
         ):
             gsa_preempted_flag = True
-        if free_i_num - num_blocks_to_allocate_total < 20:
+        if free_i_num - num_blocks_to_allocate_total < 1024:
             gsa_preempted_flag = True
         if gsa_preempted_flag:
             pass
@@ -2727,9 +2784,15 @@ class GSAV2(UcmSparseBase):
         kv_cache_groups = kv_cache_manager.kv_cache_config.kv_cache_groups
 
         num_output_tokens = self._resolve_output_tokens(request)
-        if num_output_tokens == 1:
+
+        first_sparse = not getattr(request, "gsa_sparse_initialized", False)
+        if first_sparse:
+            assert num_output_tokens >= 1
+            assert request.num_output_placeholders == 0
             kv_cache_manager.free(request)
+            request.block_hashes = []
             request.cache_salt = "gsa" + uuid.uuid4().hex
+            request.gsa_sparse_initialized = True
 
         num_blocks_to_allocate = self._get_num_blocks_to_allocate(
             coordinator, request, num_slots_sparsed, kv_cache_groups

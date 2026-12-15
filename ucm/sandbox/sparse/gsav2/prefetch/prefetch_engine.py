@@ -58,9 +58,17 @@ class GSAPrefetchBase:
             if vllm_config.additional_config is not None
             else {}
         )
-        self.enable_sparse_sfa_c8 = bool(
-            additional_config.get("enable_sparse_sfa_c8", False)
-        )
+        if "enable_sparse_sfa_c8" in additional_config:
+            self.enable_sparse_sfa_c8 = bool(
+                additional_config.get("enable_sparse_sfa_c8", False)
+            )
+        else:
+            _cache_dtype = getattr(
+                getattr(vllm_config, "cache_config", None),
+                "cache_dtype",
+                None,
+            )
+            self.enable_sparse_sfa_c8 = _cache_dtype in ("fp8", "int8")
         self.is_log = is_log
         self.max_block_len = vllm_config.model_config.max_model_len
         self.block_size = vllm_config.cache_config.block_size

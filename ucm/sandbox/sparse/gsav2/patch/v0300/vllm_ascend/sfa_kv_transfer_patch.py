@@ -12,7 +12,7 @@ version:
 
 * ``maybe_execute_sparse_attention_begin/finished`` hooks around the layer
   (pdmix / decode workers, ``layer_id < layer_num``, prefill steps only --
-  gated by ``PTOPK_PREFETCH_ENABLE`` and the runner-attached
+  gated by ``IS_OPEN_GSA`` and the runner-attached
   ``has_prefill``).
 * One unified indexer call for sparse layers: the patched backend forward
   (``indexer_patch.py``) computes the k path, persists it into the
@@ -55,7 +55,7 @@ def forward(
         maybe_execute_sparse_attention_begin,
         maybe_execute_sparse_attention_finished,
     )
-    from ucm.sparse.utils import DEFAULT_TOPK_LEN, PTOPK_PREFETCH_ENABLE, SPA_TOKENS_LEN
+    from ucm.sparse.utils import DEFAULT_TOPK_LEN, IS_OPEN_GSA, SPA_TOKENS_LEN
 
     assert output is not None, "Output tensor must be provided."
     # GSA (v0230): pdmix runs the sparse path on producer+consumer workers;
@@ -67,7 +67,7 @@ def forward(
     gsa_active = (
         (is_pdmix or not self.vllm_config.kv_transfer_config.is_kv_producer)
         and has_ucm_sparse()
-        and PTOPK_PREFETCH_ENABLE
+        and IS_OPEN_GSA
         and self.layer_id < self.layer_num
     )
     if self.enable_sparse_sfa_turboquant:

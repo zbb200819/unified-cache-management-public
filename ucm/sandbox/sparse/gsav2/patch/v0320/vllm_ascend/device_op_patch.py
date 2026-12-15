@@ -56,7 +56,7 @@ def indexer_select_post_process(
     sfa_impl=None,
 ) -> torch.Tensor:
     from ucm.sparse.state import has_ucm_sparse
-    from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     indexer_cache_idx = indexer_k_cache_idx
     if enable_sparse_li_c4:
@@ -69,7 +69,7 @@ def indexer_select_post_process(
     if (
         sfa_impl is not None
         and has_ucm_sparse()
-        and PTOPK_PREFETCH_ENABLE
+        and IS_OPEN_GSA
         and sfa_impl.layer_id < sfa_impl.layer_num
         and (
             sfa_impl.is_pdmix
@@ -345,7 +345,7 @@ def indexer_select_post_process_a5(
     sfa_impl=None,
 ) -> torch.Tensor:
     from ucm.sparse.state import has_ucm_sparse
-    from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     indexer_cache_idx = indexer_k_cache_idx
     indexer_scale_cache_idx = indexer_scale_cache_idx
@@ -354,7 +354,7 @@ def indexer_select_post_process_a5(
     if (
         sfa_impl is not None
         and has_ucm_sparse()
-        and PTOPK_PREFETCH_ENABLE
+        and IS_OPEN_GSA
         and sfa_impl.layer_id < sfa_impl.layer_num
         and (
             sfa_impl.is_pdmix

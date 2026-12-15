@@ -107,7 +107,7 @@ def schedule(self) -> RecomputeSchedulerOutput:
     """
     from ucm.sparse.base import INVALID_SLOT
     from ucm.sparse.state import get_ucm_sparse, has_ucm_sparse
-    from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     # NOTE(woosuk) on the scheduling algorithm:
     # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -149,7 +149,7 @@ def schedule(self) -> RecomputeSchedulerOutput:
         token_budget = 0
 
     # GSA: reset the scheduler-side free-slot allocator for this step.
-    if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+    if has_ucm_sparse() and IS_OPEN_GSA:
         get_ucm_sparse().update_scheduler_free_slot(0)
 
     # First, schedule the RUNNING requests.
@@ -301,7 +301,7 @@ def schedule(self) -> RecomputeSchedulerOutput:
                         # GSA: account for the freed blocks so the free-slot
                         # estimate stays accurate when a request is dropped to
                         # the PD proxy without going through _preempt_request.
-                        if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+                        if has_ucm_sparse() and IS_OPEN_GSA:
                             get_ucm_sparse().update_scheduler_free_slot(
                                 -1
                                 * len(recomputed_req._all_token_ids)

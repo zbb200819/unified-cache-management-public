@@ -59,7 +59,7 @@ logger = init_logger(__name__)
 def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
     from ucm.sparse.base import INVALID_SLOT
     from ucm.sparse.state import get_ucm_sparse, has_ucm_sparse
-    from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     self.current_step += 1
     # NOTE(woosuk) on the scheduling algorithm:
@@ -110,7 +110,7 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
     self.kv_cache_manager.new_step_starts()
 
     # GSA: reset the scheduler-side free-slot allocator for this step.
-    if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+    if has_ucm_sparse() and IS_OPEN_GSA:
         get_ucm_sparse().update_scheduler_free_slot(0)
 
     # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
@@ -922,7 +922,7 @@ def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
 
 def _finish_recomputed_request(self, request: Request) -> None:
     from ucm.sparse.state import get_ucm_sparse, has_ucm_sparse
-    from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     # GSA: on 0.23.0 the no-offload fallback freed the request's blocks
     # directly (``kv_cache_manager.free``) and decremented the scheduler-side
@@ -930,7 +930,7 @@ def _finish_recomputed_request(self, request: Request) -> None:
     # via ``finish_requests`` (blocks freed in ``_free_request``, which does
     # not touch the reservation counter), so the same decrement is applied
     # before the request is dropped to P for recomputation.
-    if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+    if has_ucm_sparse() and IS_OPEN_GSA:
         get_ucm_sparse().update_scheduler_free_slot(
             -1 * len(request._all_token_ids) // self.block_size
         )

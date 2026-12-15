@@ -82,7 +82,7 @@ def _make_gsa_aware_init(orig_init):
         **kwargs,
     ) -> None:
         from ucm.sparse.state import has_ucm_sparse
-        from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE, init_indexer_layer_map
+        from ucm.sparse.utils import IS_OPEN_GSA, init_indexer_layer_map
 
         orig_init(
             self,
@@ -148,7 +148,7 @@ def _make_gsa_aware_init(orig_init):
         # ``indexer_patch.py``); the impl keeps aliases for the begin hook
         # and the GSA forward. Only layers below layer_num with an indexer
         # on pdmix / decode nodes have a cache.
-        if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+        if has_ucm_sparse() and IS_OPEN_GSA:
             if self.has_indexer and (
                 self.is_pdmix or not self.vllm_config.kv_transfer_config.is_kv_producer
             ):
@@ -179,11 +179,11 @@ def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
     again whenever the GSA sparse path is inactive.
     """
     from ucm.sparse.state import has_ucm_sparse
-    from ucm.sparse.utils import PTOPK_PREFETCH_ENABLE
+    from ucm.sparse.utils import IS_OPEN_GSA
 
     if (
         has_ucm_sparse()
-        and PTOPK_PREFETCH_ENABLE
+        and IS_OPEN_GSA
         and self.layer_id < self.layer_num
         and (
             self.is_pdmix

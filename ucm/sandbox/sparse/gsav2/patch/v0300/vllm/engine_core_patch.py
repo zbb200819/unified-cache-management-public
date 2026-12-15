@@ -182,3 +182,26 @@ def _patch(mod):
         _patched.__kwdefaults__ = __init__.__kwdefaults__
         patch_or_inject(mod.EngineCore, "__init__", _patched)
         logger.info("UCM GSA EngineCore.__init__ patch applied")
+
+    orig_step_with_batch_queue = getattr(mod.EngineCore, "step_with_batch_queue", None)
+    if orig_step_with_batch_queue is not None:
+
+        def step_with_batch_queue(self):
+            gsa_barrier_pending = any(
+                queued_output.gsa_prefill_barrier
+                for _, queued_output, _ in (self.batch_queue or ())
+            )
+            if not gsa_barrier_pending:
+                return orig_step_with_batch_queue(self)
+            scheduler = self.scheduler
+            orig_has_requests = scheduler.has_requests
+            scheduler.has_requests = lambda: False
+            try:
+                return orig_step_with_batch_queue(self)
+            finally:
+                scheduler.has_requests = orig_has_requests
+
+        patch_or_inject(
+            mod.EngineCore, "step_with_batch_queue", step_with_batch_queue
+        )
+        logger.info("UCM GSA EngineCore.step_with_batch_queue patch applied")

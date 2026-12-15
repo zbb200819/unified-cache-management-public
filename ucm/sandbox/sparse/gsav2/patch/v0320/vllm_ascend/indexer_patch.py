@@ -51,7 +51,7 @@ def _make_gsa_aware_backend_init(orig_init):
         from ucm.sparse.state import has_ucm_sparse
         from ucm.sparse.utils import (
             MAX_INDEXER_BLOCK_NUM,
-            PTOPK_PREFETCH_ENABLE,
+            IS_OPEN_GSA,
             init_indexer_layer_map,
         )
 
@@ -82,7 +82,7 @@ def _make_gsa_aware_backend_init(orig_init):
         else:
             self.cur_topk_index = self.layer_num - 1
         self._gsa_layer_active = False
-        if has_ucm_sparse() and PTOPK_PREFETCH_ENABLE:
+        if has_ucm_sparse() and IS_OPEN_GSA:
             if self.is_pdmix or not self.vllm_config.kv_transfer_config.is_kv_producer:
                 # gsa param
                 num_slots = MAX_INDEXER_BLOCK_NUM
